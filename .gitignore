@@ -3,6 +3,7 @@ sample log/
 samples/
 reports/
 *_report.html
+install_check_*.html
 *.tzz
 *.tgz
 *.tar.gz
