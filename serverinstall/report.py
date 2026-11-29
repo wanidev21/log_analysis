@@ -8,6 +8,7 @@ from datetime import datetime
 
 from . import APP_NAME, __version__
 from .inventory import pcie_cards, raid_volumes, unassigned_drives
+from .checks import _slot_key
 
 STATUS_META = {  # 화면 표시, HTML 배지 클래스
     "fail": ("이상", "fail"), "warn": ("주의", "warn"), "ok": ("정상", "ok"),
@@ -29,14 +30,23 @@ AREA_EN = {"시스템": "System", "메모리": "Memory", "디스크": "Disk", "�
            "커널": "Kernel", "시간": "Time", "수집": "Collect"}
 
 
+def result(items):
+    """미수집 항목이 있으면 전체 정상으로 표시하지 않는다."""
+    statuses = set(it["status"] for it in items)
+    for status, label in (("fail", "FAIL"), ("skip", "INCOMPLETE"), ("warn", "WARN")):
+        if status in statuses:
+            return label
+    return "PASS" if "ok" in statuses else "INCOMPLETE"
+
+
 def console(items, osd, bmc, out_path, width=80):
     """모니터에 바로 보여 줄 짧은 요약 (결과·문제 영역·주요 사양·보고서 경로).
     GUI 없는 서버의 텍스트 콘솔은 한글을 못 그리므로 영문 ASCII 로만 쓴다. 자세한 내용은 HTML 보고서."""
     model, serial = ident(osd, bmc)
     st = set(it["status"] for it in items)
-    result = "FAIL" if "fail" in st else "WARN" if "warn" in st else "PASS"
+    verdict = result(items)
     lines = ["", "=== Install Check: %s / %s (%s) ===" % (model, serial, osd.get("host") or "?"),
-             "Result : %s" % result]
+             "Result : %s" % verdict]
     for status, label in (("fail", "FAIL"), ("warn", "WARN"), ("skip", "SKIP")):
         areas = _unique(AREA_EN.get(it["area"], it["area"]) for it in items if it["status"] == status)
         if areas:
@@ -126,10 +136,16 @@ def render_html(items, osd, bmc, bmc_error=None):
     for it in items:
         lab, cls = STATUS_META[it["status"]]
         det = "".join("<li>%s</li>" % esc(d) for d in it["details"] if d)
-        li.append('<li class="item s-%s"><span class="badge b-%s">%s</span><span class="area">%s</span>'
+        li.append('<li class="item s-%s" data-status="%s" data-area="%s"><span class="badge b-%s">%s</span><span class="area">%s</span>'
                   '<div><div class="title">%s</div>%s</div></li>'
-                  % (cls, cls, lab, esc(it["area"]), esc(it["title"]), "<ul>%s</ul>" % det if det else ""))
-    checks = '<ul class="items">%s</ul>' % "".join(li)
+                  % (cls, esc(it["status"]), esc(it["area"]), cls, lab, esc(it["area"]), esc(it["title"]), "<ul>%s</ul>" % det if det else ""))
+    filters = '<div id="check-filters" class="filters" hidden><div>판정: '
+    filters += "".join('<button type="button" class="chip" data-filter="status" data-value="%s" aria-pressed="true">%s</button>'
+                       % (k, esc("%s (%s)" % (STATUS_META[k][0], k))) for k in ("fail", "warn", "skip", "ok", "info"))
+    filters += '</div><div>영역: ' + "".join(
+        '<button type="button" class="chip" data-filter="area" data-value="%s" aria-pressed="true">%s</button>'
+        % (esc(a), esc(a)) for a in _unique(it["area"] for it in items)) + '</div></div>'
+    checks = filters + '<ul class="items">%s</ul>' % "".join(li)
 
     sysinfo = [("모델", model), ("시리얼", serial), ("호스트", osd.get("host")), ("OS", osd.get("os_name")),
                ("커널", osd.get("kernel")), ("BMC 전원 상태", (bmc or {}).get("power")),
@@ -143,10 +159,18 @@ def render_html(items, osd, bmc, bmc_error=None):
     if bmc_error:
         sections.append(_section("BMC 접속", "<p>%s</p>" % esc(bmc_error)))
 
+    links = []
+    for i, section in enumerate(sections):
+        anchor = "section-%d" % i
+        title = re.search(r"<h2>(.*?)(?: <small>|</h2>)", section).group(1)
+        links.append('<a href="#%s">%s</a>' % (anchor, title))
+        sections[i] = section.replace('<section>', '<section id="%s">' % anchor, 1)
+    navigation = '<nav class="section-links" aria-label="보고서 목차">%s</nav>' % " · ".join(links)
     return HTML.format(
         title=esc("%s - %s %s" % (APP_NAME, model, serial)), app=esc(APP_NAME), ver=esc(__version__),
+        result=esc(result(items)),
         model=esc(model), serial=esc(serial), host=esc(osd.get("host") or ""), now=esc(now), tiles=tiles,
-        body="".join(sections))
+        body=navigation + "".join(sections))
 
 
 def _inventory(osd, bmc):
@@ -169,7 +193,7 @@ def _inventory(osd, bmc):
         rows.append([c["slot"] or "온보드", c["name"], c["kind"],
                      ("포트 %d" % n if c["kind"] in ("네트워크", "FC") else str(n)) if n else "",
                      ", ".join(c["drivers"]) or ("(없음)" if c["no_driver"] else ""), link,
-                     {"both": c["health"] or "확인", "os": "OS만", "bmc": "OS 미인식"}[c["seen"]]])
+                     {"both": c["health"] or "확인", "os": "OS만", "bmc": "OS 미인식", "ambiguous": "장치 대조 미확정"}[c["seen"]]])
     out.append(_section("PCIe 카드", _table(["슬롯", "카드", "종류", "기능", "드라이버", "링크", "BMC 대조"], rows),
                         "슬롯 순서, 온보드는 마지막"))
 
@@ -194,7 +218,8 @@ def _inventory(osd, bmc):
         vols = raid_volumes(osd, bmc)
         if vols or bmc["drives"]:
             rows = [[v["controller"], v["name"], v["raid"] or "?", _b(v["size_bytes"]),
-                     ", ".join(d["name"] for d in v["drives"]) or "-", v["os_disk"] or "-",
+                     ", ".join(d["name"] for d in v["drives"]) or "-",
+                     v["os_disk"] or ("후보: " + ", ".join(v["os_candidates"]) if v["os_candidates"] else "미확인"),
                      " / ".join(x for x in (v["state"], v["health"]) if x)] for v in vols]
             free = unassigned_drives(bmc)
             rows += [[d["controller"], "(볼륨 없음)", "-", _b(d["size_bytes"]), d["name"], "-", ""] for d in free]
@@ -208,8 +233,7 @@ def _inventory(osd, bmc):
 
 
 def _slot_num(s):
-    m = re.search(r"(\d+)\s*$", s or "")
-    return int(m.group(1)) if m else (s or "")
+    return _slot_key(s)
 
 
 def _g(v):
@@ -292,7 +316,20 @@ th, td {{ text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--gri
 th {{ color: var(--muted); font-weight: 600; white-space: nowrap; }}
 footer {{ margin-top: 24px; color: var(--muted); font-size: 12px; text-align: center; }}
 @media (max-width: 600px) {{ .item {{ grid-template-columns: auto 1fr; }} .item > div {{ grid-column: 1 / -1; }} }}
-@media print {{ section {{ break-inside: avoid; }} }}
+.section-links {{ margin-top: 18px; line-height: 2; }}
+.section-links a {{ color: var(--accent); }}
+.filters {{ margin-bottom: 12px; line-height: 2.5; }}
+.chip {{ background: var(--surface); color: var(--ink); border: 1px solid var(--grid); border-radius: 16px; padding: 4px 10px; margin: 2px; cursor: pointer; }}
+.chip[aria-pressed="true"] {{ border-color: var(--accent); background: var(--warn-bg); }}
+.item[hidden], [hidden] {{ display: none !important; }}
+@media print {{
+  section {{ break-inside: auto; }}
+  thead {{ display: table-header-group; }}
+  tr, .item {{ break-inside: avoid; page-break-inside: avoid; }}
+  h2 {{ break-after: avoid; }}
+  .tw {{ overflow: visible; }}
+  .filters, .section-links {{ display: none; }}
+}}
 </style>
 </head>
 <body>
@@ -300,11 +337,32 @@ footer {{ margin-top: 24px; color: var(--muted); font-size: 12px; text-align: ce
 <header>
   <h1>{model} · {serial}</h1>
   <div class="sub">{host} · 점검 {now} · {app} v{ver}</div>
+  <p><strong>종합 결과: {result}</strong> · INCOMPLETE 는 확인하지 못한 항목이 있다는 뜻입니다.</p>
 </header>
 <div class="tiles">{tiles}</div>
 {body}
 <footer>{app} v{ver}</footer>
 </div>
+<script>
+(function () {{
+  var controls = document.getElementById('check-filters');
+  if (!controls) return;
+  controls.hidden = false;
+  controls.addEventListener('click', function (event) {{
+    var button = event.target;
+    if (!button.hasAttribute('data-filter')) return;
+    button.setAttribute('aria-pressed', button.getAttribute('aria-pressed') === 'true' ? 'false' : 'true');
+    var enabled = {{status: [], area: []}};
+    Array.prototype.forEach.call(controls.querySelectorAll('[aria-pressed="true"]'), function (chip) {{
+      enabled[chip.getAttribute('data-filter')].push(chip.getAttribute('data-value'));
+    }});
+    Array.prototype.forEach.call(document.querySelectorAll('.items > .item'), function (item) {{
+      item.hidden = enabled.status.indexOf(item.getAttribute('data-status')) < 0 ||
+                    enabled.area.indexOf(item.getAttribute('data-area')) < 0;
+    }});
+  }});
+}})();
+</script>
 </body>
 </html>
 """

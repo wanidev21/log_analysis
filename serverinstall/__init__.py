@@ -10,5 +10,5 @@
 대상 서버의 Python 3.6 (RHEL 8 platform-python) 에서도 돌도록 3.6 문법과 표준 라이브러리만 쓴다.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 APP_NAME = "서버 설치 검증기"

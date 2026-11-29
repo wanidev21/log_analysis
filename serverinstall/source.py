@@ -8,6 +8,11 @@ import os
 import re
 import subprocess
 
+
+def _decode(data):
+    # Windows 로 복사·편집한 오프라인 자료도 Linux 줄바꿈과 동일하게 처리한다.
+    return data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+
 # 명령 이름 → (실행 인자, sosreport 안의 파일)
 COMMANDS = {
     "dmidecode": (["dmidecode"], "sos_commands/hardware/dmidecode"),
@@ -32,22 +37,28 @@ class LiveSource(object):
     def read(self, path):
         try:
             with open(path, "rb") as f:
-                return f.read().decode("utf-8", "replace")
+                return _decode(f.read())
         except (OSError, IOError):
             return None
 
     def cmd(self, name, *extra):
         args = COMMANDS[name][0] if name in COMMANDS else [name]
         try:
-            p = subprocess.Popen(list(args) + list(extra), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            env = dict(os.environ, LC_ALL="C", LANG="C")
+            p = subprocess.Popen(list(args) + list(extra), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
             out, _ = p.communicate(timeout=60)
-        except (OSError, subprocess.TimeoutExpired):
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.communicate()
+            self.missing.append(" ".join(list(args) + list(extra)) + " (timeout)")
+            return None
+        except OSError:
             self.missing.append(" ".join(list(args) + list(extra)))
             return None
-        if p.returncode != 0 and not out:
+        if p.returncode != 0:
             self.missing.append(" ".join(list(args) + list(extra)))
             return None
-        return out.decode("utf-8", "replace")
+        return _decode(out)
 
     # --- 장치 목록: /sys 를 직접 읽는다
 
@@ -61,7 +72,8 @@ class LiveSource(object):
                 continue  # bond, bridge, lo 같은 가상 장치
             mac = (self.read(os.path.join(d, "bonding_slave/perm_hwaddr"))
                    or self.read(os.path.join(d, "address")) or "").strip()
-            drv = os.path.basename(os.path.realpath(os.path.join(d, "device/driver")))
+            drv_path = os.path.join(d, "device/driver")
+            drv = os.path.basename(os.path.realpath(drv_path)) if os.path.islink(drv_path) else ""
             bus = os.path.basename(os.path.realpath(os.path.join(d, "device")))
             carrier = (self.read(os.path.join(d, "carrier")) or "").strip()
             speed = (self.read(os.path.join(d, "speed")) or "").strip()
@@ -90,6 +102,8 @@ class LiveSource(object):
                 "model": (self.read(os.path.join(d, "device/model")) or "").strip(),
                 "vendor": (self.read(os.path.join(d, "device/vendor")) or "").strip(),
                 "path": os.path.realpath(d),
+                "wwid": (self.read(os.path.join(d, "device/wwid")) or self.read(os.path.join(d, "wwid")) or "").strip(),
+                "serial": (self.read(os.path.join(d, "device/serial")) or "").strip(),
             })
         return out
 
@@ -99,6 +113,8 @@ class SosSource(object):
     kind = "sosreport"
 
     def __init__(self, root):
+        if not os.path.isdir(root):
+            raise ValueError("sosreport directory does not exist: %s" % root)
         self.root = root
         self.label = "sosreport (%s)" % os.path.basename(os.path.normpath(root))
         self.missing = []
@@ -107,7 +123,7 @@ class SosSource(object):
         full = os.path.join(self.root, *path.strip("/").split("/"))
         try:
             with open(full, "rb") as f:
-                return f.read().decode("utf-8", "replace")
+                return _decode(f.read())
         except (OSError, IOError):
             return None
 
@@ -120,7 +136,11 @@ class SosSource(object):
 
     def net_devices(self):
         net = "sos_commands/networking"
-        names = [f[len("ethtool_-i_"):] for f in os.listdir(os.path.join(self.root, *net.split("/")))
+        folder = os.path.join(self.root, *net.split("/"))
+        if not os.path.isdir(folder):
+            self.missing.append("networking")
+            return []
+        names = [f[len("ethtool_-i_"):] for f in os.listdir(folder)
                  if f.startswith("ethtool_-i_")]
         links = _parse_ip_links(self.cmd("ip_addr") or "")
         out = []
@@ -159,6 +179,9 @@ class SosSource(object):
                 "model": model.group(1).replace("_", " ") if model else "",
                 "vendor": vendor.group(1) if vendor else "",
                 "path": "/sys/" + m.group(2),
+                "wwid": (self.read("/sys/block/%s/device/wwid" % name)
+                         or self.read("/sys/block/%s/wwid" % name) or _udev_value(udev, "ID_WWN") or "").strip(),
+                "serial": (_udev_value(udev, "ID_SERIAL_SHORT") or "").strip(),
             })
         return out
 
@@ -190,3 +213,8 @@ def _size_bytes(s):
     if not m:
         return None
     return int(float(m.group(1)) * 1024 ** "BKMGTP".index(m.group(2) or "B"))
+
+
+def _udev_value(text, key):
+    m = re.search(r"^E: %s=(.*)$" % re.escape(key), text, re.M)
+    return m.group(1) if m else ""

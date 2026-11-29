@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 
 
 def collect(src):
-    o = {"source": src.label}
+    o = {"source": src.label, "source_kind": src.kind}
     osr = src.read("/etc/os-release") or ""
     m = re.search(r'^PRETTY_NAME="?([^"\n]*)', osr, re.M)
     o["os_name"] = (m.group(1) if m else (src.read("/etc/redhat-release") or "").strip()) or "?"
@@ -25,9 +25,14 @@ def collect(src):
     o["host"] = ((src.read("/etc/hostname") or src.read("/proc/sys/kernel/hostname") or "").strip()
                  .split(".")[0])
 
-    _cpu(o, src.read("/proc/cpuinfo") or "")
+    cpuinfo = src.read("/proc/cpuinfo")
+    if not cpuinfo:
+        src.missing.append("/proc/cpuinfo")
+    _cpu(o, cpuinfo or "")
     mem = re.search(r"^MemTotal:\s+(\d+) kB", src.read("/proc/meminfo") or "", re.M)
     o["mem_total_gib"] = int(mem.group(1)) / 1024.0 / 1024 if mem else None
+    if not mem:
+        src.missing.append("/proc/meminfo")
     _dmi(o, src.cmd("dmidecode"))
     o["pci"] = parse_lspci(src.cmd("lspci") or "")
     o["nics"] = src.net_devices()

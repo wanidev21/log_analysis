@@ -24,12 +24,14 @@ from serverinstall import APP_NAME, __version__, checks, oscollect, redfish, rep
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="%s v%s - 신규 설치 서버의 HW·OS 점검" % (APP_NAME, __version__))
+    ap = argparse.ArgumentParser(description="Server install verifier v%s - HW/OS checks for a newly installed server" % __version__)
     ap.add_argument("--bmc-host", default=redfish.DEFAULT_HOST,
-                    help="BMC 주소 (기본: XCC LAN over USB %s)" % redfish.DEFAULT_HOST)
-    ap.add_argument("--bmc-user", help="BMC 계정. 지정하지 않으면 물어본다")
-    ap.add_argument("--no-bmc", action="store_true", help="BMC 를 읽지 않고 OS 만 점검")
-    ap.add_argument("-o", "--output", default=".", help="보고서를 만들 폴더 (기본: 현재 폴더)")
+                    help="BMC address (default: XCC LAN over USB %s)" % redfish.DEFAULT_HOST)
+    ap.add_argument("--bmc-ca", metavar="FILE", help="Trusted CA bundle for BMC TLS verification")
+    ap.add_argument("--bmc-insecure", action="store_true", help="Explicitly skip BMC TLS certificate verification")
+    ap.add_argument("--bmc-user", help="BMC user name. Prompted if omitted")
+    ap.add_argument("--no-bmc", action="store_true", help="Skip BMC checks and check the OS only")
+    ap.add_argument("-o", "--output", default=".", help="Folder for the HTML report (default: current folder)")
     ap.add_argument("--sos", metavar="DIR", help=argparse.SUPPRESS)
     ap.add_argument("--redfish-mock", metavar="DIR", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
@@ -38,7 +40,17 @@ def main(argv=None):
     def say(msg):
         print(msg, file=sys.stderr)
 
-    src = source.SosSource(args.sos) if args.sos else source.LiveSource()
+    if not args.sos and not sys.platform.startswith("linux"):
+        say("Error: live checks require Linux. Use --sos for offline validation.")
+        return 2
+    if args.redfish_mock and not os.path.isdir(args.redfish_mock):
+        say("Error: Redfish mock directory does not exist.")
+        return 2
+    try:
+        src = source.SosSource(args.sos) if args.sos else source.LiveSource()
+    except ValueError:
+        say("Error: sosreport directory does not exist.")
+        return 2
     if src.kind == "live" and hasattr(os, "geteuid") and os.geteuid() != 0:
         say("Note: run as root, otherwise dmidecode and some data cannot be read.")
 
@@ -53,7 +65,13 @@ def main(argv=None):
             user = args.bmc_user or _ask("BMC user (Enter to skip BMC checks): ")
             if user:
                 pw = os.environ.get("SERVERINSTALL_BMC_PASSWORD") or getpass.getpass("BMC password: ")
-                client = redfish.Client(args.bmc_host, user, pw)
+                if args.bmc_insecure:
+                    say("Warning: BMC TLS certificate verification is disabled (--bmc-insecure).")
+                try:
+                    client = redfish.Client(args.bmc_host, user, pw, ca_file=args.bmc_ca, insecure=args.bmc_insecure)
+                except (OSError, ValueError) as e:
+                    client, bmc_error = None, "Cannot load BMC CA bundle: %s" % e
+                    say("Cannot load BMC CA bundle. Check --bmc-ca FILE. HW checks skipped.")
             else:
                 client, bmc_error = None, "BMC 계정을 입력하지 않아 생략했습니다."
         if client:
@@ -61,21 +79,33 @@ def main(argv=None):
             say("Collecting BMC data (%s)..." % target)
             try:
                 bmc = redfish.collect(client)
+            except redfish.CertificateError as e:
+                bmc_error = str(e)
+                say(str(e) + " HW checks skipped; OS checks continue.")
             except redfish.RedfishError as e:
                 bmc_error = str(e)
                 say("Cannot read BMC (unreachable or login failed). HW checks skipped.")
+            except (ValueError, KeyError, TypeError, AttributeError) as e:
+                # BMC 가 형식이 어긋난 값을 주어도 OS 점검 보고서는 남긴다
+                bmc = None
+                bmc_error = "BMC 응답 형식을 해석하지 못했습니다: %s" % e
+                say("BMC returned unexpected data. HW checks skipped.")
     else:
         bmc_error = "--no-bmc 로 BMC 점검을 생략했습니다."
 
     items = checks.run(osd, bmc, bmc_error)
     model, serial = report.ident(osd, bmc)
-    os.makedirs(args.output, exist_ok=True)
-    out = os.path.abspath(os.path.join(args.output, "install_check_%s_%s.html"
-                                       % (_safe(serial), datetime.now().strftime("%Y%m%d_%H%M%S"))))
-    with open(out, "w", encoding="utf-8") as f:
-        f.write(report.render_html(items, osd, bmc, bmc_error))
+    try:
+        os.makedirs(args.output, exist_ok=True)
+        out = os.path.abspath(os.path.join(args.output, "install_check_%s_%s.html"
+                                           % (_safe(serial), datetime.now().strftime("%Y%m%d_%H%M%S_%f"))))
+        with open(out, "w", encoding="utf-8") as f:
+            f.write(report.render_html(items, osd, bmc, bmc_error))
+    except OSError as e:
+        say("Error: cannot write HTML report (errno %s). Check output directory and permissions." % e.errno)
+        return 2
     print(report.console(items, osd, bmc, out, shutil.get_terminal_size((80, 25)).columns))
-    return 1 if any(it["status"] == "fail" for it in items) else 0
+    return 1 if report.result(items) == "FAIL" else (2 if report.result(items) == "INCOMPLETE" else 0)
 
 
 def _ask(prompt):

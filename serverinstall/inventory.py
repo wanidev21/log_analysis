@@ -52,7 +52,7 @@ def pcie_cards(osd, bmc):
         })
     for b in (bmc or {}).get("pcie", []):
         cand = [c for c in cards if c["ids"] & b["ids"] and c["seen"] == "os"]
-        pick = [c for c in cand if b["slot"] and c["slot"] == b["slot"]] or (cand if len(cand) == 1 else cand[:1])
+        pick = [c for c in cand if b["slot"] and c["slot"] == b["slot"]] or (cand if len(cand) == 1 else [])
         if pick:
             c = pick[0]
             c["seen"], c["health"] = "both", b["health"]
@@ -63,7 +63,7 @@ def pcie_cards(osd, bmc):
         elif b["ids"] and not PLACEHOLDER.match(b["name"]):
             cards.append({"dev": "", "slot": b["slot"], "name": b["name"], "kind": "", "ids": b["ids"], "functions": 0,
                           "drivers": [], "no_driver": [], "narrow": False, "slow": False,
-                          "cur": "", "max": "", "health": b["health"], "seen": "bmc"})
+                          "cur": "", "max": "", "health": b["health"], "seen": "ambiguous" if cand else "bmc"})
     cards.sort(key=_slot_order)
     return cards
 
@@ -73,17 +73,48 @@ def _slot_order(c):
     return (0, int(s), c["dev"]) if s.isdigit() and s != "0" else (1, 0, c["dev"])
 
 
+def _disk_ids(d):
+    """WWN 표기를 정규화하고 시리얼을 별도로 비교한다."""
+    out = set()
+    for value in list(d.get("identifiers") or []) + [d.get("wwn"), d.get("wwid")]:
+        value = str(value or "").strip().lower()
+        value = re.sub(r"^(?:0x|naa[.:]|eui[.:]|wwn[.:])", "", value)
+        value = re.sub(r"[\s:.-]", "", value)
+        if value:
+            out.add(("wwn", value))
+    serial = str(d.get("serial") or "").strip().lower()
+    if serial:
+        out.add(("serial", serial))
+    return out
+
+
 def raid_volumes(osd, bmc):
-    """[{controller, name, raid, size_bytes, drives: [드라이브], os_disk, state, health}]"""
+    """식별자 우선으로 양쪽에서 유일한 후보만 일대일 연결한다."""
     drives = dict((d["id"], d) for d in (bmc or {}).get("drives", []))
-    local = [d for d in osd["disks"] if d["transport"] in ("local", "nvme") and d["size_bytes"]]
-    out = []
-    for v in (bmc or {}).get("volumes", []):
-        os_disk = ""
-        if v["size_bytes"]:
-            near = [d for d in local if abs(d["size_bytes"] - v["size_bytes"]) <= v["size_bytes"] * 0.01]
-            os_disk = ", ".join(d["name"] for d in near)
-        out.append(dict(v, drives=[drives[i] for i in v["drives"] if i in drives], os_disk=os_disk))
+    local = [d for d in osd["disks"] if d["transport"] in ("local", "nvme")]
+    volumes = (bmc or {}).get("volumes", [])
+    out, used = [], set()
+    for v in volumes:
+        out.append(dict(v, drives=[drives[i] for i in v["drives"] if i in drives],
+                        os_disk="", os_candidates=[]))
+    # 안정 식별자부터 예약하며 중복 식별자는 미확정으로 남긴다.
+    stable = [[d["name"] for d in local if _disk_ids(v) & _disk_ids(d)] for v in volumes]
+    for i, candidates in enumerate(stable):
+        if len(candidates) == 1 and sum(candidates[0] in c for c in stable) == 1:
+            out[i]["os_disk"] = candidates[0]
+            used.add(candidates[0])
+    size_candidates = []
+    for i, v in enumerate(volumes):
+        near = [d["name"] for d in local if d["name"] not in used and d.get("size_bytes")
+                and v.get("size_bytes") and abs(d["size_bytes"] - v["size_bytes"]) <= v["size_bytes"] * 0.01
+                and not (_disk_ids(v) and _disk_ids(d) and not (_disk_ids(v) & _disk_ids(d)))]
+        size_candidates.append([] if out[i]["os_disk"] else (stable[i] or near))
+    for i, candidates in enumerate(size_candidates):
+        out[i]["os_candidates"] = candidates
+        if not stable[i] and len(candidates) == 1 and candidates[0] not in used and sum(
+                candidates[0] in c for c in size_candidates) == 1:
+            out[i]["os_disk"] = candidates[0]
+            used.add(candidates[0])
     return out
 
 
