@@ -21,19 +21,15 @@
 - 분석은 **모두 내 PC 안에서** 이뤄집니다. 로그가 외부로 나가지 않습니다.
 - Windows에서는 **더블클릭** 한 번으로 웹 화면이 열리고, 파일을 끌어다 놓으면 끝입니다.
 
-> 같은 저장소에 신규 설치 서버를 점검하는 **[서버 설치 검증기](serverinstall/README.md)** 도 있습니다.
-> 로그 분석기는 반출한 로그를 밖에서 분석하고, 설치 검증기는 설치 현장의 서버 안에서 실행합니다.
+## 실행 폴더 만들기
 
-## 도구별 실행 폴더
-
-`python scripts/build_release.py`를 실행하면 각 도구를 독립적으로 옮겨 쓸 수 있는 폴더와 ZIP을 만듭니다.
+`python scripts/build_release.py`를 실행하면 독립적으로 옮겨 쓸 수 있는 폴더와 ZIP을 만듭니다.
 
 | 폴더 | 실행 위치 | 실행기 |
 |---|---|---|
 | `dist/server-log-analyzer/` | 엔지니어 PC | Windows: `서버 로그 분석기.bat` / Linux·macOS: `sh ./launch_log_analyzer.sh` |
-| `dist/server-install-verifier/` | 대상 Linux 서버 | `sh ./run_install_check.sh --bmc-user USERID` |
 
-필요한 도구의 폴더 전체만 복사하세요. 각 폴더에는 자체 사용 안내와 공통 규칙이 포함됩니다. 상대 도구나 원본 저장소가 없어도 실행됩니다. 공통 규칙은 소스의 `servercommon/osrules.py`에서 관리하므로 두 도구의 분류 기준은 동일합니다. 생성된 실행 폴더의 코드 대신 원본 소스를 수정하고 다시 빌드하세요.
+폴더 전체만 복사하면 원본 저장소 없이 실행됩니다. 폴더에는 자체 사용 안내가 들어 있습니다. 생성된 실행 폴더의 코드 대신 원본 소스를 수정하고 다시 빌드하세요.
 
 > 아직 초기 버전입니다. 샘플 로그가 많지 않아 규칙이 다듬어지는 중이니,
 > 잘못 판정하거나 못 읽는 로그가 있으면 [피드백](#피드백)을 부탁드립니다.
@@ -216,7 +212,7 @@ GitHub [Issues](https://github.com/wanidev21/log_analysis/issues)에 남겨 주�
 python -m unittest discover -s tests -v
 ```
 
-로그 사건 분리·원인 판정, 설치 검증기 수집·누락 처리·HTML 출력 등을 가상 데이터로 검증합니다. 추가 패키지는 필요하지 않습니다. 상세 범위와 실장비 확인 항목은 [검증 기록](docs/VALIDATION.md)에 있습니다.
+로그 사건 분리·원인 판정, 압축 해제 한도, 웹 입력 처리, 배포 묶음 실행 등을 가상 데이터로 검증합니다. 추가 패키지는 필요하지 않습니다. 상세 범위와 실장비 확인 항목은 [검증 기록](docs/VALIDATION.md)에 있습니다.
 
 v0.5.1에서는 30분 안에 발생한 전원 사건도 중간에 복구·부팅 기록이 있으면 서로 분리합니다. CLI의 `-o`에 `.html` 또는 `.htm` 경로를 주면 파일로, 폴더 경로를 주면 해당 폴더에 저장하며 필요한 폴더를 생성합니다. 잘못된 시간대(예: `+09:99`)는 분석 전에 거부합니다.
 
@@ -230,7 +226,9 @@ v0.5.1에서는 30분 안에 발생한 전원 사건도 중간에 복구·부팅
 | `serverlog/core.py` | 입력 처리(압축·중첩 압축), 덤프 찾기, BMC·OS 짝 맞추기, 개별 규칙, 집계 |
 | `serverlog/flow.py` | 사건 흐름 분석 (원인 → 결과 → 복구 재구성과 판정) |
 | `serverlog/oslog.py` | OS 로그 읽기, 시간대 판단, OS 이벤트 분류 |
+| `serverlog/osrules.py` | OS 로그 메시지 분류 규칙 |
 | `serverlog/report.py` | HTML 리포트 (외부 파일 없이 열리는 단일 파일) |
+| `serverlog/ui.py` | 웹 화면·리포트 공통 화면 요소 |
 | `serverlog/knowledge.py` | 메시지별 해설·권장 조치 |
 | `serverlog/lzop.py` | `.tzz`(lzop) 해제 (순수 Python) |
 | `serverlog/vendors/` | 벤더별 BMC 파서 (`_lenovo.py`는 IMM2·XCC 공통) |

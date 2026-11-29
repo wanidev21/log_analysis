@@ -1,42 +1,10 @@
-"""검토에서 나온 판정·웹 입력 결함의 회귀 테스트."""
+"""검토에서 나온 웹 입력·압축 해제 결함의 회귀 테스트."""
 import io
 import socket
 import unittest
 from unittest.mock import patch
 
 import serverlog_web
-from serverinstall import checks, report
-from test_regressions import sample
-
-
-class BlankStatusTests(unittest.TestCase):
-    def setUp(self):
-        self.osd, self.bmc = sample()
-
-    def verdict(self):
-        return report.result(checks.run(self.osd, self.bmc))
-
-    def test_all_blank_status_is_not_pass(self):
-        for key in ("cpus", "dimms", "drives", "volumes", "psus", "fans"):
-            for d in self.bmc[key]:
-                d["health"] = ""
-                d["state"] = ""
-        self.assertEqual(self.verdict(), "INCOMPLETE")
-
-    def test_blank_drive_health_is_skip_not_ok(self):
-        for d in self.bmc["drives"]:
-            d["health"] = ""
-        rows = [r for r in checks.run(self.osd, self.bmc) if r["area"] == "디스크"]
-        self.assertTrue(any(r["status"] == "skip" and "상태값" in r["title"] for r in rows))
-        self.assertFalse(any(r["status"] == "ok" for r in rows))
-
-    def test_disabled_cpu_fails_with_reason(self):
-        self.bmc["cpus"].append(dict(self.bmc["cpus"][0], socket="1", state="Disabled"))
-        rows = [r for r in checks.run(self.osd, self.bmc) if r["area"] == "CPU"]
-        self.assertTrue(any(r["status"] == "fail" and "비활성" in r["title"] for r in rows))
-
-    def test_healthy_still_pass(self):
-        self.assertEqual(self.verdict(), "PASS")
 
 
 class _FakeHandler(object):

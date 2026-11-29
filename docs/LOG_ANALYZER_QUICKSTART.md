@@ -1,6 +1,6 @@
 # 서버 로그 분석기
 
-엔지니어 PC에서 BMC 덤프와 Linux 로그를 분석하는 도구입니다. 이 폴더 전체만 있으면 실행할 수 있으며 설치 검증기는 필요하지 않습니다. Python 3.8 이상이 필요합니다.
+엔지니어 PC에서 BMC 덤프와 Linux 로그를 분석하는 도구입니다. 이 폴더 전체만 있으면 실행할 수 있습니다. Python 3.8 이상이 필요합니다.
 
 ## Windows에서 실행
 
@@ -18,6 +18,6 @@ sh ./launch_log_analyzer.sh
 python3 serverlog.py /path/to/logs -o reports --open
 ```
 
-분석은 PC 안에서 수행하며, 웹 실행 결과는 이 폴더의 `reports/`에 저장됩니다. 다른 PC로 옮길 때는 폴더 전체를 복사하세요. `servercommon/`은 실행에 필요한 공통 규칙입니다.
+분석은 PC 안에서 수행하며, 웹 실행 결과는 이 폴더의 `reports/`에 저장됩니다. 다른 PC로 옮길 때는 폴더 전체를 복사하세요.
 
 상세 설명: MANUAL.md

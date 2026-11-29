@@ -1,5 +1,4 @@
 """짝짓기·날짜·시간대·복구 판정의 집중 회귀 테스트."""
-import ast
 import os
 import tempfile
 import unittest
@@ -160,13 +159,6 @@ class RecoveryTests(unittest.TestCase):
         f = {"title": ev[0]["msg"], "evidence": []}
         flow.link_findings([f], flow.analyze_flow(ev))
         self.assertEqual(f["evidence"][0].count("전원 꺼짐"), 1)
-
-
-class CompatibilityTests(unittest.TestCase):
-    def test_python36_syntax(self):
-        root = Path(__file__).resolve().parents[1]
-        for name in ("serverlog/core.py", "servercommon/osrules.py"):
-            ast.parse((root / name).read_text(encoding="utf-8"), feature_version=(3, 6))
 
 
 if __name__ == "__main__":

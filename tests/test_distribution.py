@@ -1,12 +1,10 @@
-"""각 배포 ZIP만 복사한 상태에서 실행기와 필수 모듈을 확인한다."""
+"""배포 ZIP만 복사한 상태에서 실행기와 필수 모듈을 확인한다."""
 import contextlib
 import hashlib
 import importlib.util
 import io
 import json
-import os
 from pathlib import Path
-import shutil
 import socket
 import subprocess
 import sys
@@ -17,9 +15,6 @@ from urllib.request import urlopen
 from urllib.error import URLError
 import zipfile
 
-from demo_fixture import write_fixture
-from servercommon.osrules import classify_line
-from serverlog.oslog import classify_line as analyze_line
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('release_builder', str(ROOT/'scripts/build_release.py'))
@@ -40,7 +35,6 @@ class DistributionTests(unittest.TestCase):
             with zipfile.ZipFile(str(bundle)) as z:
                 z.extractall(str(cls.isolated))
         cls.log = cls.isolated/'server-log-analyzer'
-        cls.install = cls.isolated/'server-install-verifier'
 
     @classmethod
     def tearDownClass(cls):
@@ -50,16 +44,14 @@ class DistributionTests(unittest.TestCase):
         return subprocess.run([sys.executable, '-E', str(script)]+list(args), cwd=str(self.work),
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='utf-8', timeout=20)
 
-    def test_bundles_have_no_opposite_tool(self):
-        self.assertFalse((self.install/'serverlog').exists())
+    def test_bundle_has_only_log_analyzer(self):
+        self.assertEqual(sorted(p.name for p in self.isolated.iterdir()), ['server-log-analyzer'])
         self.assertFalse((self.log/'serverinstall').exists())
-        self.assertFalse((self.install/'serverlog_web.py').exists())
-        for folder in (self.log, self.install):
-            self.assertFalse((folder/'reports').exists())
-            self.assertTrue((folder/'servercommon/osrules.py').is_file())
+        self.assertFalse((self.log/'reports').exists())
+        self.assertTrue((self.log/'serverlog/osrules.py').is_file())
 
     def test_bundle_hashes_and_launcher_line_endings(self):
-        for folder in (self.log, self.install):
+        for folder in (self.log,):
             for row in (folder/'SHA256SUMS.txt').read_text(encoding='utf-8').splitlines():
                 digest, name = row.split('  ', 1)
                 self.assertEqual(hashlib.sha256((folder/name).read_bytes()).hexdigest(), digest)
@@ -68,19 +60,6 @@ class DistributionTests(unittest.TestCase):
         batch = (self.log/'서버 로그 분석기.bat').read_bytes()
         self.assertIn(b'\r\n', batch)
 
-    def test_install_bundle_never_imports_log_analyzer(self):
-        code = 'import sys;sys.path.insert(0,sys.argv[1]);import serverinstall.checks;assert "serverlog" not in sys.modules'
-        p = self.run_python('-c', code, str(self.install))
-        self.assertEqual(p.returncode, 0, p.stderr)
-
-    def test_install_bundle_mock_to_report(self):
-        sos, mock = write_fixture(self.work/'sample data')
-        out = self.work/'standalone reports'
-        p = self.run_python(self.install/'serverinstall.py', '--sos', str(sos), '--redfish-mock', str(mock), '-o', str(out))
-        self.assertEqual(p.returncode, 0, p.stderr+p.stdout)
-        self.assertIn('Result : PASS', p.stdout)
-        self.assertEqual(len(list(out.glob('*.html'))), 1)
-
     def test_log_cli_and_launcher_help_outside_source(self):
         p = self.run_python(self.log/'serverlog.py', '--formats')
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -88,9 +67,11 @@ class DistributionTests(unittest.TestCase):
         p = self.run_python(self.log/'launch_log_analyzer.py', '--help')
         self.assertEqual(p.returncode, 0, p.stderr)
 
-    def test_shared_classification_stays_identical(self):
+    def test_os_classification_rule(self):
+        from serverlog.osrules import classify_line
+        from serverlog.oslog import classify_line as analyze_line
         self.assertIs(classify_line, analyze_line)
-        self.assertEqual(classify_line('kernel','Kernel panic - not syncing'), ('cause','kernel','E'))
+        self.assertEqual(classify_line('kernel', 'Kernel panic - not syncing'), ('cause', 'kernel', 'E'))
 
     def test_isolated_web_launcher_serves_its_own_reports(self):
         with socket.socket() as probe:
@@ -123,23 +104,6 @@ class DistributionTests(unittest.TestCase):
                 process.communicate(timeout=5)
             except subprocess.TimeoutExpired:
                 process.kill(); process.communicate()
-
-    def test_install_shell_forwards_spaced_arguments(self):
-        shell = os.environ.get('SERVERTOOLS_TEST_SHELL') or shutil.which('sh')
-        if not shell and Path('C:/Program Files/Git/bin/bash.exe').is_file():
-            shell = 'C:/Program Files/Git/bin/bash.exe'
-        if not shell:
-            self.skipTest('POSIX shell unavailable')
-        sos, mock = write_fixture(self.work/'shell sample')
-        out = self.work/'shell reports'
-        # Git Bash에는 현재 Python 실행 파일 폴더를 명시적으로 전달한다.
-        env = dict(os.environ)
-        env['PATH'] = str(Path(sys.executable).parent)+os.pathsep+env.get('PATH','')
-        p = subprocess.run([shell, str(self.install/'run_install_check.sh'), '--sos', str(sos),
-                            '--redfish-mock', str(mock), '-o', str(out)], cwd=str(self.work), env=env,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='utf-8', timeout=20)
-        self.assertEqual(p.returncode, 0, p.stderr+p.stdout)
-        self.assertEqual(len(list(out.glob('*.html'))), 1)
 
 
 if __name__ == '__main__': unittest.main()

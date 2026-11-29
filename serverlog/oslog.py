@@ -23,7 +23,7 @@ MONTHS = {m: i for i, m in enumerate(
 DOW = {d: i for i, d in enumerate(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"])}
 
 # 흐름 분석 역할 이름 (flow.py 와 같은 값)
-from servercommon.osrules import (
+from .osrules import (
     OUTCOME, CAUSE, RESOLVE, ACTION, BOOT, LOGIN,
     OS_RULES, OS_KEEP_EXTRA, CAT_LABEL, classify_line,
 )
