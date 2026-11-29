@@ -19,8 +19,16 @@ install_check_*.html
 __pycache__/
 *.pyc
 
+# 자동 생성한 실행 폴더와 배포 ZIP
+dist/
+
 # 편집기·OS
 .vscode/
 .idea/
 Thumbs.db
 .DS_Store
+
+# 로컬 작업물 및 분리한 Git 저장소
+tmp/
+output/
+repositories/
