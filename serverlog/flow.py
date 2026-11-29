@@ -96,6 +96,29 @@ def cause_cat(msg):
     return "other"
 
 
+def _component_ids(msg):
+    """숫자를 지우기 전에 장치 식별자를 추출해 다른 부품의 복구와 구분한다."""
+    ids = set()
+    for rx, kind in (
+            (r"\b(?:Power Supply|PSU)\s*#?\s*(\d+)\b", "psu"),
+            (r"\bDIMM[ _:#-]*([A-Z]*\d+(?:[._/-]\d+)*)\b", "dimm"),
+            (r"\b(?:disk|drive|HDD|SSD)\s*#?\s*([A-Z]*\d+(?:[._:/-]\d+)*)\b", "disk"),
+            (r"\b((?:sd|hd|vd)[a-z]+|nvme\d+n\d+)\b", "device"),
+            (r"\b(?:CPU|processor)\s*(\d+)\b", "cpu"),
+            (r"\bFan\s*(\d+)\b", "fan")):
+        ids.update((kind, m.group(1).lower().lstrip("0") or "0") for m in re.finditer(rx, msg, re.I))
+    return ids
+
+
+def _recovery_matches(cause, recovery):
+    e, c = cause
+    r, rc = recovery
+    if c[1] != rc[1] or r["ts"] <= e["ts"]:
+        return False
+    a, b = _component_ids(e["msg"]), _component_ids(r["msg"])
+    return a == b if a and b else True
+
+
 def classify(e):
     """(역할, 세부 분류) 또는 None(흐름과 무관)."""
     if e.get("kind") == "os":  # OS 이벤트는 oslog 가 읽을 때 이미 분류했다
@@ -203,7 +226,11 @@ def analyze_flow(events, collected=None):
                if c and (c[0] == OUTCOME or (c[0] == ACTION and c[1] == "user_power"))]
     episodes = []
     for e, c in anchors:
-        if episodes and e["ts"] - episodes[-1][-1][0]["ts"] <= MERGE_GAP:
+        previous = episodes[-1][-1][0]["ts"] if episodes else None
+        boot_between = previous is not None and any(
+            c0[0] == BOOT and previous < ev0["ts"] < e["ts"]
+            for ev0, c0 in between(previous, e["ts"], roles={BOOT}))
+        if episodes and e["ts"] - previous <= MERGE_GAP and not boot_between:
             episodes[-1].append((e, c))
         else:
             episodes.append([(e, c)])
@@ -311,7 +338,7 @@ def _build_incident(anc, between, ev, nxt_start, explicit_on):
     downtime = (boot["ts"] - off_ts).total_seconds() if (offs and boot) else None
     after_actions = [(e, c) for e, c in after if c[0] == ACTION]
     resolves = [(e, c) for e, c in after_all
-                if c[0] == RESOLVE and c[1] in {cc[1] for _, cc in causes}
+                if c[0] == RESOLVE and any(_recovery_matches(cause, (e, c)) for cause in causes)
                 and e["ts"] - off_ts <= RESOLVE_LIMIT]
 
     # 원인 후보 평가: 심각도와 결과까지의 시간 간격
@@ -421,7 +448,7 @@ def _build_incident(anc, between, ev, nxt_start, explicit_on):
             notes.append("BMC에는 전원 꺼짐·리셋 기록이 없습니다 → OS 안에서 강제로 재시작했을 가능성이 큽니다.")
     if os_boot and offs and not wtmp_only:  # 부팅 시각만 아는 경우 중단 시간은 알 수 없다
         down_from = offs[0]["ts"]
-        notes.append("OS가 다시 올라온 시각: %s → 서비스 중단(OS 기준) 약 %s."
+        notes.append("OS가 다시 올라온 시각: %s → OS 부팅 기준 중단 구간 약 %s (서비스 복구 시각은 확인되지 않음)."
                      % (fmt_ts(os_boot["ts"]), fmt_dur((os_boot["ts"] - down_from).total_seconds())))
     post = []
     if os_boot or boot:
@@ -456,7 +483,10 @@ def _build_incident(anc, between, ev, nxt_start, explicit_on):
                      % fmt_ts(bmc_restart["ts"]))
     if offs and not wtmp_only:
         if downtime is not None:
-            notes.append("다시 켜지기까지 %s 걸렸습니다 (%s)." % (fmt_dur(downtime), fmt_ts(boot["ts"])))
+            basis = ("OS 부팅 기준" if classify(boot)[1] == "os_boot" else
+                     "전원 복원 기준" if R_EXPLICIT_ON.search(boot["msg"]) else "BMC 부팅 진행 기록 기준")
+            notes.append("%s 중단 구간 %s (%s). 서비스 복구 시각은 별도 확인이 필요합니다."
+                         % (basis, fmt_dur(downtime), fmt_ts(boot["ts"])))
         elif nxt_start:
             notes.append("다음 사건(%s) 전까지 다시 켜진 기록이 없습니다. 그 사이 기록이 빠졌을 수 있습니다."
                          % fmt_ts(nxt_start))
@@ -580,7 +610,7 @@ def _patterns(tagged, covered, between, incidents):
         unresolved = 0
         for e, c in evs:
             res = between(e["ts"], e["ts"] + RESOLVE_LIMIT, roles=(RESOLVE,))
-            if not any(cc[1] == c[1] and ee["ts"] > e["ts"] for ee, cc in res):
+            if not any(_recovery_matches((e, c), recovery) for recovery in res):
                 unresolved += 1
         exact = {e["msg"] for e, c in evs}  # 숫자까지 같은 메시지만 같은 증상으로 본다
         linked = sorted({fmt_ts(i["start"])[:16] for i in incidents if exact & i["cause_msgs"]})
@@ -654,9 +684,11 @@ def _interpret_cluster(evs, between):
     paths = [e for e, c in evs if re.search(r"Failing path|path is down|checker failed path", e["msg"])]
     if paths:
         maps = sorted({m.group(1) for e in paths for m in [re.search(r"(\w+): \w+ - ", e["msg"])] if m})
-        back = [e for e, c in between(first, last + timedelta(hours=1), roles=(RESOLVE,)) if c[1] == "storage"]
+        res = between(first, last + timedelta(hours=1), roles=(RESOLVE,))
+        restored = [next((r["ts"] for r, rc in res if _recovery_matches((e, c), (r, rc))), None)
+                    for e, c in evs if e in paths]
         zero = any(re.search(r"remaining active paths: 0", e["msg"]) for e, c in evs)
-        span = fmt_dur((back[0]["ts"] - first).total_seconds()) if back else "복구 기록 없음"
+        span = fmt_dur((max(restored) - first).total_seconds()) if all(restored) else "복구 기록 없음"
         txt = "스토리지 경로가 끊겼습니다%s (%s)." % (" (%s)" % ", ".join(maps) if maps else "", span)
         if zero:
             txt += " 남은 경로가 0개가 된 순간이 있어 I/O가 멈췄을 수 있습니다."
@@ -667,7 +699,7 @@ def _interpret_cluster(evs, between):
     main = CAT_LABEL[cats.most_common(1)[0][0]]
     span = fmt_dur((last - first).total_seconds()) if last > first else "순간"
     res = between(first, last + RESOLVE_LIMIT, roles=(RESOLVE,))
-    ok = any(cc[1] in cats for ee, cc in res)
+    ok = all(any(_recovery_matches(cause, recovery) for recovery in res) for cause in evs)
     return "%s 경고 %d건 (%s 동안), 서비스 중단 기록 없음%s." % (
         main, len(evs), span, ", 복구 기록 있음" if ok else ", 복구 기록 없음")
 
@@ -681,8 +713,8 @@ def link_findings(findings, flow):
         for i in flow["incidents"]:
             when = "%s 사건" % fmt_ts(i["start"])[:16]
             if i.get("cause_msg") == msg:
-                f["evidence"].append("흐름 분석: 이 이벤트 %s 뒤 %s → %s (사건 흐름 분석 참고)"
-                                     % (fmt_dur(i["cause_gap"]), i["out_label"], i["headline"]))
+                f["evidence"].append("흐름 분석: 이 이벤트 %s 뒤 %s (사건 흐름 분석 참고)"
+                                     % (fmt_dur(i["cause_gap"]), i["headline"]))
             elif msg in i.get("mid_msgs", ()):
                 f["evidence"].append("흐름 분석: %s 도중에 기록됐습니다%s."
                                      % (when, " (작업 기간)" if i.get("work_period") else ""))

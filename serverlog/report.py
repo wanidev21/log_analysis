@@ -7,6 +7,7 @@ from datetime import datetime
 
 from . import APP_NAME, __version__
 from .core import SEV_LABEL, fmt_ts
+from .ui import CSS as UI_CSS, BRAND
 
 LEVEL_META = {
     "critical": ("심각", "!"),
@@ -87,7 +88,12 @@ def render_html(ctx, src_name, nav=""):
                 '<li class="finding f-%s"><span class="badge b-%s"><span class="ico">%s</span>%s</span>'
                 '<div class="f-body"><div class="f-title">%s</div><div class="f-detail">%s</div>%s</div></li>'
                 % (f["level"], f["level"], icon, label, esc(f["title"]), esc(f["detail"]), extra))
-        findings_html = '<ul class="findings">%s</ul>' % "".join(items)
+        cnt = Counter(f["level"] for f in ctx["findings"])
+        bar = "".join(
+            '<button type="button" class="ff b-%s" data-level="%s" aria-pressed="true">%s %d</button>'
+            % (lv, lv, LEVEL_META[lv][0], cnt[lv]) for lv in ("critical", "warning", "info") if cnt[lv])
+        findings_html = ('<div class="ffilter" role="group" aria-label="등급별로 보기">%s</div>'
+                         '<ul class="findings">%s</ul>' % (bar, "".join(items)))
     else:
         findings_html = '<p class="empty">자동 규칙으로 찾은 이상 징후가 없습니다.</p>'
 
@@ -143,9 +149,17 @@ def render_html(ctx, src_name, nav=""):
     }
     data_json = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
     files_used = "".join("<li class='mono'>%s</li>" % esc(f) for f in sorted(set(ctx["files_used"])))
+    sm = (ctx.get("flow") or {}).get("summary") or {}
+    metrics = "".join('<div class="incident-metric"%s><label>%s</label><strong>%d</strong></div>' % (
+        ' style="--mc:var(%s)"' % color if color else '', label, sm.get(key, 0))
+        for key, label, color in (("incidents", "전체 사건", ""), ("fault", "장애 추정", "--crit"),
+                                  ("planned", "계획 작업", "--accent"), ("unexplained", "원인 미상", "--serious")))
 
     return HTML_TEMPLATE.format(
         nav=nav,
+        ui_css=UI_CSS, brand=BRAND, incident_metrics=metrics,
+        os_nav='<a href="#oslog"><b>03</b> OS 로그</a>' if osi else '',
+        os_quick='<a href="#oslog">OS 로그</a>' if osi else '',
         flow_section=render_flow(ctx.get("flow"), (ctx.get("os") or {}).get("tz_offset")),
         os_section=render_os(ctx.get("os")),
         title=esc("%s 로그 분석" % title_host),
@@ -225,7 +239,8 @@ def render_flow(flow, off=None):
     incs = flow["incidents"]
     order = {"fault": 0, "unexplained": 1, "planned": 2}
     # 계획 작업이라도 정상 종료 없이 강제로 재시작했다면 펼쳐서 보여준다
-    main = [i for i in incs if (i["kind"] != "planned" or i.get("forced")) and not i.get("work_period")]
+    main = [i for i in incs if i["kind"] == "fault" or i.get("forced")
+            or (i["kind"] != "planned" and not i.get("work_period"))]
     side = [i for i in incs if i not in main]
     main.sort(key=lambda i: (order[i["kind"]], -i["start"].timestamp()))
     side.sort(key=lambda i: -i["start"].timestamp())
@@ -244,11 +259,31 @@ def render_flow(flow, off=None):
            '직전 원인과 이후 복구 과정을 엮어 판정</small></h2>',
            '<div class="flow-sum">%s</div>' % "".join('<span class="chip">%s</span>' % esc(c) for c in chips)]
     if flow["notes"]:
-        out.append('<ul class="flow-notes">%s</ul>' % "".join("<li>%s</li>" % esc(n) for n in flow["notes"]))
+        out.append('<details class="flow-context"><summary>분석 범위·작업 기간 참고 사항</summary>'
+                   '<ul class="flow-notes">%s</ul></details>'
+                   % "".join("<li>%s</li>" % esc(n) for n in flow["notes"]))
     if not incs:
         out.append('<p class="empty">전원 꺼짐·재시작 같은 서비스 중단 기록이 없습니다.</p>')
+    # 같은 판정이 반복되는 원인 미상 사건은 한 묶음으로 접어 긴 목록을 줄인다
+    groups, seen = [], {}
     for i in main:
-        out.append(_incident_card(i, open_chain=i["kind"] == "fault", off=off))
+        key = (i["kind"], i["headline"]) if i["kind"] == "unexplained" else id(i)
+        if key in seen:
+            seen[key].append(i)
+        else:
+            seen[key] = [i]
+            groups.append(seen[key])
+    for g in groups:
+        if len(g) == 1:
+            out.append(_incident_card(g[0], open_chain=g[0]["kind"] == "fault", off=off))
+            continue
+        label, color = KIND_META[g[0]["kind"]]
+        starts = sorted(i["start"] for i in g)
+        out.append('<details class="inc-group k-%s" style="--kc:%s"><summary><span class="kbadge">%s</span> '
+                   '<b>%s</b> <span class="small">%d건 · %s ~ %s UTC</span></summary>%s</details>'
+                   % (g[0]["kind"], color, esc(label), esc(g[0]["headline"]), len(g),
+                      esc(fmt_ts(starts[0])[:10]), esc(fmt_ts(starts[-1])[:10]),
+                      "".join(_incident_card(i, False, off) for i in g)))
     if side:
         out.append('<details class="more"><summary>계획 작업·작업 기간 사건 %d건 펼치기</summary>%s</details>'
                    % (len(side), "".join(_incident_card(i, False, off) for i in side)))
@@ -415,6 +450,17 @@ table.chain tr.anchor td {{ background: var(--accent-bg); font-weight: 600; }}
   color: var(--ink-2); background: var(--page); border: 1px solid var(--border); }}
 .src-os {{ color: var(--accent); }}
 details.more > summary {{ margin-top: 6px; }}
+.inc-group {{ border: 1px solid var(--border); border-left: 4px solid var(--kc); border-radius: 8px;
+  padding: 10px 14px; margin-bottom: 12px; }}
+.inc-group > summary {{ cursor: pointer; }}
+.inc-group[open] > summary {{ margin-bottom: 10px; }}
+.inc-group .inc {{ margin-left: 4px; }}
+.ffilter {{ display: flex; gap: 6px; flex-wrap: wrap; margin: 0 0 8px; }}
+.ffilter .ff {{ font-size: 12px; padding: 2px 10px; border-radius: 12px; cursor: pointer; }}
+.ffilter .ff[aria-pressed="false"] {{ opacity: .45; text-decoration: line-through; }}
+.finding.f-hide {{ display: none; }}
+@media print {{ .ffilter {{ display: none; }} .finding.f-hide {{ display: flex; }}
+  }}
 .legend span::before {{ content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 2px;
   margin-right: 6px; vertical-align: -1px; background: var(--c); }}
 .chart {{ position: relative; }}
@@ -460,34 +506,44 @@ footer ul {{ columns: 2; padding-left: 18px; }}
 .theme-btn {{ float: right; }}
 @media (max-width: 640px) {{ footer ul {{ columns: 1; }} .f-critical {{ margin: 0 -12px; padding: 12px; }} section {{ padding: 16px 12px; }} }}
 @media print {{ .controls, .theme-btn {{ display: none; }} .scroll {{ max-height: none; }} }}
+{ui_css}
 </style>
+<script>try {{ const t=localStorage.getItem('serverlog-theme'); if(t==='light'||t==='dark')document.documentElement.dataset.theme=t; }} catch(e) {{}}</script>
 </head>
 <body>
+<aside class="app-sidebar" aria-label="리포트 탐색">
+  <a class="app-brand" href="#report-top">{brand}<span>ServerLog</span></a>
+  <div class="sidebar-caption">ANALYSIS REPORT</div>
+  <div class="side-label">분석 리포트</div>
+  <nav class="side-links"><a class="active" href="#flow"><b>01</b> 사건 흐름</a>
+    <a href="#findings"><b>02</b> 발견 사항</a>{os_nav}
+    <a href="#timeline"><b>04</b> 타임라인</a><a href="#events"><b>05</b> 전체 이벤트</a>
+    <a href="#system"><b>06</b> 장비·수집 정보</a></nav>
+  <div class="side-bottom">분석 근거를 함께 확인하세요.<br>판정은 수집된 기록에 따른 추정입니다.</div>
+</aside>
+<main class="app-main report-main">
 <div class="wrap">
+<div class="topbar" id="report-top"><div class="breadcrumb">분석 기록 &nbsp;/&nbsp; <b>로그 분석 리포트</b></div>
+  <div class="toolbar"><span class="version">v{version}</span><button type="button" id="themeBtn">테마 전환</button></div></div>
 {nav}
-<header>
-  <div class="controls theme-btn"><button type="button" id="themeBtn">테마 전환</button></div>
-  <h1>{host} 로그 분석 리포트</h1>
-  <div class="sub">원본: <span class="mono">{src}</span> · 생성: {gen} · {app} v{version}</div>
+<header class="page-heading report-heading">
+  <div class="eyebrow">BMC + OS INCIDENT REPORT</div>
+  <h1>{host}</h1>
+  <div class="sub">원본 <span class="mono">{src}</span><br>생성 {gen} · 모든 사건 시각은 UTC 기준</div>
 </header>
-
-<section>
-  <h2>시스템 정보</h2>
-  <dl class="grid">{head_kv}</dl>
-</section>
-
-<div class="tiles">{tiles}</div>
-
-<section>
+<div class="incident-metrics">{incident_metrics}</div>
+<nav class="report-nav" aria-label="빠른 이동"><a href="#flow">사건 흐름</a><a href="#findings">발견 사항</a>{os_quick}<a href="#timeline">타임라인</a><a href="#events">전체 이벤트</a><a href="#system">장비 정보</a></nav>
+{flow_section}
+<section id="findings">
   <h2>발견 사항 <small>자동 규칙 기반 · 최종 판단은 엔지니어가 확인</small></h2>
   {findings}
 </section>
 
-{flow_section}
-
 {os_section}
 
-<section>
+<section><h2>로그 집계 <small>개별 이벤트의 등급별 건수 · 사건 수와 구분</small></h2><div class="tiles">{tiles}</div></section>
+
+<section id="timeline">
   <h2>이벤트 타임라인 <small>{unit_label} 이벤트 수 · UTC</small></h2>
   <div class="legend">
     <span style="--c: var(--crit)">Error</span>
@@ -554,6 +610,9 @@ footer ul {{ columns: 2; padding-left: 18px; }}
 </section>
 </div>
 
+<details class="system-info" id="system"><summary>장비·수집 정보 확인</summary>
+<section><h2>시스템 정보</h2><dl class="grid">{head_kv}</dl></section></details>
+
 <section>
   <h2>BMC 시스템 로그 오류 패턴 <small>오류 키워드가 들어간 줄을 묶음 · {n_patterns}개 패턴 (상위 100개 표시)</small></h2>
   <div class="tbl-wrap scroll"><table>
@@ -572,15 +631,23 @@ footer ul {{ columns: 2; padding-left: 18px; }}
   <ul>{files_used}</ul>
 </footer>
 </div>
+</main>
 
 <script>
 const DATA = {data_json};
 (function () {{
+  // 발견 사항 등급 필터: 누른 등급을 숨기거나 다시 보인다
+  document.querySelectorAll('.ffilter .ff').forEach(b => b.addEventListener('click', () => {{
+    const on = b.getAttribute('aria-pressed') !== 'true';
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    document.querySelectorAll('.finding.f-' + b.dataset.level).forEach(li => li.classList.toggle('f-hide', !on));
+  }}));
   const root = document.documentElement;
   document.getElementById('themeBtn').addEventListener('click', () => {{
     const dark = root.dataset.theme ? root.dataset.theme === 'dark'
       : matchMedia('(prefers-color-scheme: dark)').matches;
     root.dataset.theme = dark ? 'light' : 'dark';
+    try {{ localStorage.setItem('serverlog-theme',root.dataset.theme); }} catch(e) {{}}
   }});
 
   // ---------- 이벤트 표

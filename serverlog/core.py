@@ -19,6 +19,7 @@ import re
 import shutil
 import tarfile
 import tempfile
+import time
 import zipfile
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
@@ -87,8 +88,42 @@ def is_safe_relpath(rel):
 ARCHIVE_EXTS = (".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar", ".zip", ".tzz", ".lzo")
 MAX_NESTED_ARCHIVE = 2 * 1024 ** 3  # 이보다 큰 안쪽 압축 파일은 풀지 않는다
 MAX_NESTED_DEPTH = 2
+MAX_EXTRACT_BYTES = 8 * 1024 ** 3
+MAX_EXTRACT_MEMBERS = 200000
 # 제어 문자, Windows 에서 쓸 수 없는 문자, 깨진 인코딩이 들어간 이름
 BAD_NAME_RE = re.compile(r'[\x00-\x1f<>:"|?*\\]|[\udc80-\udcff]')
+
+
+class _ExtractionLimit(ArchiveError):
+    """중첩 압축에서도 건너뛰면 안 되는 해제 한도 초과."""
+
+
+class _ExtractionBudget:
+    """입력 하나에서 생성하는 모든 파일과 중간 tar의 공통 예산."""
+
+    def __init__(self):
+        self.bytes = 0
+        self.members = 0
+
+    def check_size(self, size):
+        if size < 0 or size > MAX_EXTRACT_BYTES - self.bytes:
+            raise _ExtractionLimit("압축 해제 용량 한도를 초과했습니다 (%d 바이트)" % MAX_EXTRACT_BYTES)
+
+    def add_member(self):
+        if self.members >= MAX_EXTRACT_MEMBERS:
+            raise _ExtractionLimit("압축 해제 항목 수 한도를 초과했습니다 (%d개)" % MAX_EXTRACT_MEMBERS)
+        self.members += 1
+
+    def write(self, out, data):
+        self.check_size(len(data))
+        self.bytes += out.write(data)
+
+    def copy(self, src, out):
+        while True:
+            data = src.read(min(1024 * 1024, MAX_EXTRACT_BYTES - self.bytes + 1))
+            if not data:
+                break
+            self.write(out, data)
 
 
 def strip_archive_ext(name):
@@ -103,7 +138,7 @@ def is_archive_name(name):
     return name.lower().endswith(ARCHIVE_EXTS)
 
 
-def extract_archive(path):
+def extract_archive(path, budget=None):
     """압축을 임시 폴더 안의 '<원래 이름에서 확장자를 뺀 폴더>' 에 푼다.
 
     돌려주는 값은 그 임시 폴더(최상위)다. 정리는 호출한 쪽에서 한다.
@@ -118,52 +153,87 @@ def extract_archive(path):
     # sosreport 는 파일이 수만 개라 분석에 쓰는 것만 골라 푼다
     keep = oslog.SOS_KEEP if base.lower().startswith("sosreport") else None
     try:
-        _extract_into(path, dest, keep)
+        _extract_into(path, dest, keep, budget)
     except Exception:
         shutil.rmtree(top, ignore_errors=True)
         raise
     return top
 
 
-def _extract_into(path, dest, keep=None):
+def _extract_into(path, dest, keep=None, budget=None):
     """keep: 정규식. 주어지면 tar 안에서 이름이 맞는 파일만 푼다."""
     from . import lzop
+    if budget is None:
+        budget = _ExtractionBudget()
     real = os.path.realpath(dest) + os.sep
     if lzop.is_lzop(path):
         # .tzz/.lzo: lzop 을 풀면 tar 가 나온다
         tar_path = dest + ".tar"
-        lzop.decompress_file(path, tar_path)
         try:
-            _extract_into(tar_path, dest)
+            lzop.decompress_file(path, tar_path, budget)
+            _extract_into(tar_path, dest, keep, budget)
         finally:
-            os.remove(tar_path)
+            if os.path.exists(tar_path):
+                os.remove(tar_path)
         return
     if zipfile.is_zipfile(path):
         with zipfile.ZipFile(path) as z:
-            for m in z.namelist():
-                if not os.path.realpath(os.path.join(dest, m)).startswith(real):
-                    raise ValueError("압축 파일에 안전하지 않은 경로가 있습니다: %s" % m)
-            z.extractall(dest)
+            for m in z.infolist():
+                budget.add_member()
+                target = os.path.join(dest, m.filename)
+                if not os.path.realpath(target).startswith(real):
+                    raise ValueError("압축 파일에 안전하지 않은 경로가 있습니다: %s" % m.filename)
+                budget.check_size(m.file_size)
+                try:
+                    if m.filename.endswith("/"):
+                        os.makedirs(target, exist_ok=True)
+                    else:
+                        os.makedirs(os.path.dirname(target), exist_ok=True)
+                        with z.open(m) as src, open(target, "wb") as out:
+                            budget.copy(src, out)
+                        # 연도 없는 syslog 는 파일 수정 시각으로 연도를 추정하므로 원래 시각을 남긴다
+                        ts = time.mktime(m.date_time + (0, 0, -1))
+                        os.utime(target, (ts, ts))
+                except _ExtractionLimit:
+                    raise
+                except (OSError, ValueError, OverflowError):
+                    # Windows 에서 만들 수 없는 이름 등은 건너뛴다 (tar 와 같은 처리)
+                    continue
         return
-    kw = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
     with tarfile.open(path) as t:
         for m in t:
+            budget.add_member()
             if m.issym() or m.islnk() or m.isdev() or BAD_NAME_RE.search(m.name):
                 continue
             if keep is not None and not (m.isfile() and keep.match(m.name)):
                 continue
             if not os.path.realpath(os.path.join(dest, m.name)).startswith(real):
                 continue
+            if not (m.isfile() or m.isdir()):
+                continue
+            budget.check_size(m.size)
             try:
-                t.extract(m, dest, **kw)
+                if hasattr(tarfile, "data_filter"):
+                    m = tarfile.data_filter(m, dest)
+                target = os.path.join(dest, m.name)
+                if m.isdir():
+                    os.makedirs(target, exist_ok=True)
+                else:
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    with t.extractfile(m) as src, open(target, "wb") as out:
+                        budget.copy(src, out)
+                    # 연도 없는 syslog 는 파일 수정 시각으로 연도를 추정하므로 원래 시각을 남긴다
+                    os.utime(target, (m.mtime, m.mtime))
             except (OSError, tarfile.TarError):
                 # BMC 덤프에는 Windows 에서 만들 수 없는 이름 등이 섞여 있다. 분석과 무관하니 건너뛴다.
                 continue
 
 
-def _scan(path, temps, depth=0):
+def _scan(path, temps, depth=0, budget=None):
     """path 아래의 덤프 [(루트, 파서)] 를 찾는다. 안쪽 압축 파일도 임시 폴더에 풀어서 찾는다."""
     from . import vendors
+    if budget is None:
+        budget = _ExtractionBudget()
     found, archives = [], []
     for dirpath, dirnames, filenames in os.walk(path):
         dirnames.sort()
@@ -180,11 +250,13 @@ def _scan(path, temps, depth=0):
             if os.path.getsize(arc) > MAX_NESTED_ARCHIVE:
                 continue
             try:
-                top = extract_archive(arc)
+                top = extract_archive(arc, budget)
+            except _ExtractionLimit:
+                raise
             except Exception:  # 지원하지 않거나 깨진 압축은 건너뛴다
                 continue
             temps.append(top)
-            found += _scan(top, temps, depth + 1)
+            found += _scan(top, temps, depth + 1, budget)
     return found
 
 
@@ -205,17 +277,22 @@ class DumpSource:
     def __enter__(self):
         from . import oslog
         base = self.path
+        budget = _ExtractionBudget()
         if os.path.isfile(base):
             if not is_archive_name(base) and oslog.sniff(base):
                 # 압축이 아닌 OS 로그 파일 하나
                 self.os_sources = [{"type": oslog.sniff(base), "path": base}]
                 return self
             try:
-                base = extract_archive(base)
+                base = extract_archive(base, budget)
             except Exception as e:
                 raise ArchiveError("압축을 풀 수 없습니다: %s" % e)
             self.temps.append(base)
-        self.dumps = _scan(base, self.temps)
+        try:
+            self.dumps = _scan(base, self.temps, budget=budget)
+        except Exception:
+            self.__exit__()
+            raise
         skip = [root for root, _ in self.dumps]
         for top in [base] + [t for t in self.temps if t != base]:
             self.os_sources += oslog.find_sources(top, skip)
@@ -506,6 +583,7 @@ def build_ctx(dump, osd=None, pair_note="", tz_override=None):
         os_events = oslog.to_events(osd, offset)
         lines = osd["lines"]
         meta = osd["meta"]
+        tz_src = "; ".join([tz_src] + meta.get("notes", []))
         ctx["os"] = {
             "host": osd["host"], "serial": osd["serial"], "release": meta.get("release", ""),
             "kernel": meta.get("kernel", ""), "product": meta.get("product", ""),
@@ -545,21 +623,34 @@ def analyze_dump(root, parser, name=None):
     return build_ctx(parse_dump(root, parser, name))
 
 
+def _known_serial(value):
+    """빈 값과 제조사가 채우지 않은 시리얼은 식별 근거로 쓰지 않는다."""
+    value = re.sub(r"[^A-Z0-9]", "", (value or "").upper())
+    if value in ("", "UNKNOWN", "NA", "NONE", "NULL", "NOTSPECIFIED", "NOTAVAILABLE",
+                 "TOBEFILLEDBYOEM", "DEFAULTSTRING", "SYSTEMSERIALNUMBER", "INVALID"):
+        return ""
+    return "" if set(value) <= {"0"} or set(value) <= {"F"} else value
+
+
 def _pair(dumps, os_groups):
     """OS 로그 묶음을 시리얼·호스트 이름으로 BMC 덤프와 짝짓는다. [(dump, osd|None, 메모)]"""
     pairs = [[d, None, ""] for d in dumps]
     left = []
+    def conflicts(p, g):
+        a, b = _known_serial(p[0]["system"].get("serial")), _known_serial(g.get("serial"))
+        return bool(a and b and a != b)
+
     for g in os_groups:
         hit = None
         for p in pairs:
             ds = p[0]["system"]
-            if p[1] is None and g["serial"] and ds.get("serial") and g["serial"].upper() == ds["serial"].upper():
+            if p[1] is None and _known_serial(g["serial"]) and _known_serial(g["serial"]) == _known_serial(ds.get("serial")):
                 hit, note = p, "시리얼 번호(%s)가 같아 짝지음" % g["serial"]
                 break
         if hit is None:
             for p in pairs:
                 ds = p[0]["system"]
-                if p[1] is None and g["host"] and ds.get("host") and g["host"].upper() == ds["host"].upper():
+                if p[1] is None and not conflicts(p, g) and g["host"] and ds.get("host") and g["host"].upper() == ds["host"].upper():
                     hit, note = p, "호스트 이름(%s)이 같아 짝지음" % g["host"]
                     break
         if hit is not None:
@@ -567,9 +658,12 @@ def _pair(dumps, os_groups):
         else:
             left.append(g)
     free = [p for p in pairs if p[1] is None]
-    if len(free) == 1 and len(left) == 1:
+    if len(free) == 1 and len(left) == 1 and not conflicts(free[0], left[0]):
         free[0][1] = left.pop()
         free[0][2] = "함께 올라온 BMC 덤프가 하나뿐이라 짝지음 (시리얼·호스트로는 확인 못 함)"
+    for g in left:
+        if any(conflicts(p, g) for p in pairs):
+            g["pair_note"] = "BMC와 OS 시리얼 번호가 달라 짝짓지 않음"
     return pairs, left
 
 
@@ -581,10 +675,18 @@ def analyze_all(path, tz_override=None):
             raise UnsupportedDump(unsupported_message())
         # 파서가 필요한 내용을 모두 메모리로 읽으므로 이 블록이 끝나면 임시 폴더를 지워도 된다
         dumps = [parse_dump(root, parser) for root, parser in src.dumps]
-        os_groups = oslog.load(src.os_sources) if src.os_sources else []
+        def reference_dates(groups):
+            refs = {}
+            for d, g, note in _pair(dumps, groups)[0]:
+                if g is not None:
+                    ref = d["system"].get("collected") or max((e["ts"] for e in d["events"]), default=None)
+                    if ref:
+                        refs[id(g)] = ref
+            return refs
+        os_groups = oslog.load(src.os_sources, reference_dates=reference_dates) if src.os_sources else []
     if not dumps and not os_groups:
         raise UnsupportedDump(unsupported_message())
     pairs, left = _pair(dumps, os_groups)
     out = [build_ctx(d, g, note, tz_override) for d, g, note in pairs]
-    out += [build_ctx(_os_only_dump(g), g, "", tz_override) for g in left]
+    out += [build_ctx(_os_only_dump(g), g, g.get("pair_note", ""), tz_override) for g in left]
     return out

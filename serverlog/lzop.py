@@ -36,6 +36,11 @@ def lzo1x_decompress(src, dst_len):
     ip = 0
     n = len(src)
 
+    def check_length(length):
+        # 잘못된 블록이 선언 크기보다 크게 메모리를 늘리지 못하게 한다.
+        if length > dst_len - len(out):
+            raise LzoError("LZO 해제 길이가 선언 크기를 초과했습니다")
+
     def extend(base):
         # 길이 확장: 0 바이트마다 255 를 더하고 마지막 바이트를 더한다
         nonlocal ip
@@ -48,10 +53,13 @@ def lzo1x_decompress(src, dst_len):
         return add
 
     state = 0
+    if not src:
+        raise LzoError("LZO 데이터가 중간에 끊겼습니다")
     t = src[0]
     if t > 17:
         ip = 1
         t -= 17
+        check_length(t)
         out += src[ip:ip + t]
         ip += t
         state = t if t < 4 else 4
@@ -64,6 +72,7 @@ def lzo1x_decompress(src, dst_len):
                 if state == 0:
                     # 리터럴 묶음
                     length = (extend(15) if t == 0 else t) + 3
+                    check_length(length)
                     out += src[ip:ip + length]
                     ip += length
                     state = 4
@@ -99,6 +108,7 @@ def lzo1x_decompress(src, dst_len):
                 nxt = v & 3
 
             pos = len(out) - dist
+            check_length(length)
             if pos < 0:
                 raise LzoError("잘못된 LZO 데이터 (참조 위치가 범위를 벗어남)")
             if dist >= length:
@@ -107,6 +117,7 @@ def lzo1x_decompress(src, dst_len):
                 seg = out[pos:]
                 out += (seg * (length // dist + 1))[:length]
             if nxt:
+                check_length(nxt)
                 out += src[ip:ip + nxt]
                 ip += nxt
             state = nxt
@@ -117,8 +128,12 @@ def lzo1x_decompress(src, dst_len):
     return bytes(out)
 
 
-def decompress_file(src_path, dst_path):
+def decompress_file(src_path, dst_path, budget=None):
     """lzop 파일을 해제해 dst_path 에 쓴다. 해제한 바이트 수를 돌려준다."""
+    if budget is None:
+        from .core import _ExtractionBudget
+        budget = _ExtractionBudget()
+    budget.add_member()
     with open(src_path, "rb") as f, open(dst_path, "wb") as out:
         def read(n):
             b = f.read(n)
@@ -154,7 +169,11 @@ def decompress_file(src_path, dst_path):
         read(u8())  # 원본 파일 이름
         u32()  # 헤더 체크섬
         if flags & F_H_EXTRA_FIELD:
-            read(u32())
+            extra = u32()
+            while extra:
+                size = min(extra, 1024 * 1024)
+                read(size)
+                extra -= size
             u32()
         if method not in LZO1X_METHODS:
             raise LzoError("지원하지 않는 압축 방식입니다 (method=%d)" % method)
@@ -164,7 +183,13 @@ def decompress_file(src_path, dst_path):
             dst_len = u32()
             if dst_len == 0:
                 break
+            budget.check_size(dst_len)
+            # 전체 파일 대신 블록 단위로 해제하며 블록 메모리도 제한한다.
+            if dst_len > 64 * 1024 * 1024:
+                raise LzoError("lzop 블록 크기가 지원 한도를 초과했습니다")
             src_len = u32()
+            if src_len == 0 or src_len > dst_len:
+                raise LzoError("lzop 블록 길이가 올바르지 않습니다")
             d_adler = u32() if flags & F_ADLER32_D else None
             d_crc = u32() if flags & F_CRC32_D else None
             if src_len < dst_len:
@@ -178,6 +203,6 @@ def decompress_file(src_path, dst_path):
                 raise LzoError("체크섬(Adler-32)이 맞지 않습니다")
             if d_crc is not None and zlib.crc32(block) & 0xFFFFFFFF != d_crc:
                 raise LzoError("체크섬(CRC-32)이 맞지 않습니다")
-            out.write(block)
-            total += dst_len
+            budget.write(out, block)
+            total += len(block)
     return total
