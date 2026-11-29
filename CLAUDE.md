@@ -67,4 +67,4 @@ sample log/, reports/   실제 로그와 생성된 리포트 (git 제외 대상)
 - 문서, 주석, 보고서 문구는 한국어로 쓴다. 기존 코드처럼 `%` 포맷 문자열을 쓴다.
 - 수정한 뒤에는 `python -m unittest discover -s tests`를 돌리고, `sample log/`의 실제 덤프로 CLI를 돌려 리포트를 확인한다.
 - 파일을 읽고 쓸 때는 `encoding='utf-8'`을 명시한다. Windows 기본 인코딩(cp949)에서 깨진다.
-- 브랜치: 기본 브랜치는 `main`이다. v0.6.0 작업은 `serverinstall` 브랜치에 있다(검증기를 분리한 뒤에도 이름만 남음).
+- 브랜치: `main`에서 작업한다.
