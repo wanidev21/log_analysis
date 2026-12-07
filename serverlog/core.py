@@ -640,21 +640,21 @@ def _pair(dumps, os_groups):
         a, b = _known_serial(p[0]["system"].get("serial")), _known_serial(g.get("serial"))
         return bool(a and b and a != b)
 
+    # 시리얼 일치를 모든 묶음에 먼저 확정한 뒤 호스트 이름을 본다.
+    # 묶음 순서대로 둘을 함께 보면, 시리얼 없는 묶음이 같은 호스트의 BMC 를 먼저 차지할 수 있다.
+    rest = []
     for g in os_groups:
-        hit = None
-        for p in pairs:
-            ds = p[0]["system"]
-            if p[1] is None and _known_serial(g["serial"]) and _known_serial(g["serial"]) == _known_serial(ds.get("serial")):
-                hit, note = p, "시리얼 번호(%s)가 같아 짝지음" % g["serial"]
-                break
-        if hit is None:
-            for p in pairs:
-                ds = p[0]["system"]
-                if p[1] is None and not conflicts(p, g) and g["host"] and ds.get("host") and g["host"].upper() == ds["host"].upper():
-                    hit, note = p, "호스트 이름(%s)이 같아 짝지음" % g["host"]
-                    break
+        sg = _known_serial(g["serial"])
+        hit = next((p for p in pairs if p[1] is None and sg and sg == _known_serial(p[0]["system"].get("serial"))), None)
         if hit is not None:
-            hit[1], hit[2] = g, note
+            hit[1], hit[2] = g, "시리얼 번호(%s)가 같아 짝지음" % g["serial"]
+        else:
+            rest.append(g)
+    for g in rest:
+        hit = next((p for p in pairs if p[1] is None and not conflicts(p, g) and g["host"]
+                    and p[0]["system"].get("host") and g["host"].upper() == p[0]["system"]["host"].upper()), None)
+        if hit is not None:
+            hit[1], hit[2] = g, "호스트 이름(%s)이 같아 짝지음" % g["host"]
         else:
             left.append(g)
     free = [p for p in pairs if p[1] is None]

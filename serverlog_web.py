@@ -25,7 +25,7 @@ import urllib.request
 import webbrowser
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, APP_DIR)
@@ -45,6 +45,21 @@ UPLOAD_PATTERNS = vendors.input_patterns() + oslog.UPLOAD_PATTERNS
 INPUT_RX = [re.compile(r"(?:^|/)" + re.escape(p).replace(r"\*", "[^/]*") + "$") for p in UPLOAD_PATTERNS]
 index_lock = threading.Lock()
 last_activity = time.time()
+# 진행 중인 분석 수. 0 보다 크면 자동 종료와 화면 종료를 미룬다.
+jobs_lock = threading.Lock()
+active_jobs = 0
+
+
+def _job(delta):
+    global active_jobs, last_activity
+    with jobs_lock:
+        active_jobs += delta
+        last_activity = time.time()
+
+
+def _busy():
+    with jobs_lock:
+        return active_jobs > 0
 
 
 def log(msg):
@@ -81,6 +96,20 @@ def save_index(items):
 def safe_name(name):
     name = re.sub(r"[^\w.\-]+", "_", name, flags=re.UNICODE).strip("._")
     return name[:80] or "dump"
+
+
+def safe_archive_name(filename):
+    """압축 파일 이름을 정리한다. 이름 본문만 자르고 확장자(.tar.gz 등)는 살린다."""
+    base = os.path.basename(filename)
+    stem = core.strip_archive_ext(base)
+    ext = base[len(stem):].lower()
+    return safe_name(stem) + ext if ext else safe_name(base)
+
+
+def content_disposition(filename):
+    """다운로드 헤더. HTTP 헤더는 latin-1 만 담으므로 한글 이름은 filename* 로 보낸다."""
+    ascii_name = re.sub(r"[^A-Za-z0-9._\-]+", "_", filename).strip("_") or "report.html"
+    return "attachment; filename=\"%s\"; filename*=UTF-8''%s" % (ascii_name, quote(filename, safe=""))
 
 
 NAV_HTML = ('<div style="margin-bottom:12px"><a href="/" style="color:var(--accent);'
@@ -140,10 +169,21 @@ def accepted(rel):
     return core.is_archive_name(rel) and rel.count("/") <= 1
 
 
+def _mtime_seconds(ms):
+    """브라우저 File.lastModified(밀리초) → 초. 숫자가 아니거나 1990년~현재+1일 밖이면 None."""
+    if isinstance(ms, bool) or not isinstance(ms, (int, float)):
+        return None
+    ts = ms / 1000.0
+    return ts if 631152000 <= ts <= time.time() + 86400 else None
+
+
 def analyze_folder(payload):
     """브라우저가 골라 보낸 파일들로 폴더를 다시 만들어 분석한다 (BMC 덤프와 OS 로그를 함께)."""
     name = safe_name(payload.get("name") or "dump")
     files = payload.get("files") or {}
+    mtimes = payload.get("mtimes")
+    if not isinstance(mtimes, dict):
+        mtimes = {}
     tmp = tempfile.mkdtemp(prefix="serverlog_web_")
     root = os.path.join(tmp, name)  # 폴더 이름에 수집 시각이 들어 있으므로 그대로 살린다
     try:
@@ -154,6 +194,10 @@ def analyze_folder(payload):
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             with open(dest, "wb") as f:
                 f.write(base64.b64decode(b64))
+            # 연도 없는 syslog 는 파일 수정 시각으로 연도를 추정하므로, 브라우저가 알려 준 원래 시각을 되살린다
+            ts = _mtime_seconds(mtimes.get(rel))
+            if ts is not None:
+                os.utime(dest, (ts, ts))
         return [save_report(ctx) for ctx in core.analyze_all(root)]
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -163,7 +207,7 @@ def analyze_archive(filename, data):
     work = tempfile.mkdtemp(prefix="serverlog_web_")
     try:
         # 원래 파일 이름을 살려 저장해야 압축 안에 상위 폴더가 없어도 덤프 이름을 알 수 있다
-        arc = os.path.join(work, safe_name(os.path.basename(filename)))
+        arc = os.path.join(work, safe_archive_name(filename))
         with open(arc, "wb") as f:
             f.write(data)
         try:
@@ -224,7 +268,8 @@ class Handler(BaseHTTPRequestHandler):
         last_activity = time.time()
         if not self._host_ok():
             return self._send(403, {"error": "forbidden"})
-        path = urlparse(self.path).path
+        # 한글 리포트 ID 는 브라우저가 %XX 로 인코딩해 보내므로 풀어서 비교한다
+        path = unquote(urlparse(self.path).path)
         if path == "/":
             cfg = json.dumps({"files": UPLOAD_PATTERNS, "local": self.local_only,
                               "version": __version__, "app": APP_NAME,
@@ -243,7 +288,7 @@ class Handler(BaseHTTPRequestHandler):
                 q = parse_qs(urlparse(self.path).query)
                 extra = {}
                 if "download" in q:
-                    extra["Content-Disposition"] = 'attachment; filename="%s.html"' % m.group(1)
+                    extra["Content-Disposition"] = content_disposition(m.group(1) + ".html")
                 return self._send(200, data, "text/html; charset=utf-8", extra)
         return self._send(404, {"error": "not found"})
 
@@ -261,25 +306,37 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(403, {"error": "forbidden"})
         path = urlparse(self.path).path
         try:
-            if path == "/api/analyze/folder":
-                return self._send(200, {"items": analyze_folder(json.loads(body.decode("utf-8")))})
-            if path == "/api/analyze/archive":
-                fn = parse_qs(urlparse(self.path).query).get("name", ["dump.tgz"])[0]
-                return self._send(200, {"items": analyze_archive(fn, body)})
+            if path in ("/api/analyze/folder", "/api/analyze/archive"):
+                _job(+1)
+                try:
+                    if path == "/api/analyze/folder":
+                        items = analyze_folder(json.loads(body.decode("utf-8")))
+                    else:
+                        fn = parse_qs(urlparse(self.path).query).get("name", ["dump.tgz"])[0]
+                        items = analyze_archive(fn, body)
+                finally:
+                    _job(-1)
+                return self._send(200, {"items": items})
             if path == "/api/reports/delete":
                 rid = json.loads(body.decode("utf-8")).get("id", "")
                 if not re.fullmatch(r"[\w.\-]+", rid):
                     return self._send(400, {"error": "잘못된 ID"})
+                # 파일을 먼저 지운다. 실패하면 목록에 남겨 두고 오류를 알린다.
+                p = os.path.join(REPORT_DIR, rid + ".html")
+                try:
+                    if os.path.exists(p):
+                        os.remove(p)
+                except OSError as e:
+                    log("리포트 삭제 실패 (%s): %r" % (rid, e))
+                    return self._send(500, {"error": "리포트 파일을 지우지 못했습니다. 다른 프로그램에서 열려 있는지 확인하세요."})
                 with index_lock:
                     save_index([i for i in load_index() if i["id"] != rid])
-                try:
-                    os.remove(os.path.join(REPORT_DIR, rid + ".html"))
-                except OSError:
-                    pass
                 return self._send(200, {"ok": True})
             if path == "/api/shutdown":
                 if not self.local_only:
                     return self._send(403, {"error": "공유 모드에서는 화면에서 종료할 수 없습니다."})
+                if _busy():
+                    return self._send(409, {"error": "분석이 진행 중입니다. 끝난 뒤에 종료하세요."})
                 self._send(200, {"ok": True})
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
                 log("화면에서 종료")
@@ -295,7 +352,7 @@ class Handler(BaseHTTPRequestHandler):
 def idle_watchdog(server):
     while True:
         time.sleep(60)
-        if time.time() - last_activity > IDLE_EXIT_SEC:
+        if not _busy() and time.time() - last_activity > IDLE_EXIT_SEC:
             log("%d분 동안 사용하지 않아 종료" % (IDLE_EXIT_SEC // 60))
             server.shutdown()
             return
@@ -369,23 +426,7 @@ INDEX_HTML = r"""<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>서버 로그 분석기</title>
 <style>
-:root {
-  --page: #f9f9f7; --surface: #fcfcfb; --ink: #0b0b0b; --ink-2: #52514e; --muted: #898781;
-  --grid: #e1e0d9; --axis: #c3c2b7; --border: rgba(11,11,11,0.10); --accent: #2a78d6;
-  --accent-bg: rgba(42,120,214,0.08); --crit: #d03b3b; --warn: #fab219; --info: #898781;
-}
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --page: #0d0d0d; --surface: #1a1a19; --ink: #f0efec; --ink-2: #c3c2b7;
-    --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.10); --accent: #3987e5;
-    --accent-bg: rgba(57,135,229,0.12);
-  }
-}
-:root[data-theme="dark"] {
-  --page: #0d0d0d; --surface: #1a1a19; --ink: #f0efec; --ink-2: #c3c2b7;
-  --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.10); --accent: #3987e5;
-  --accent-bg: rgba(57,135,229,0.12);
-}
+/* 테마 색(--page, --ink 등)은 serverlog/ui.py 에서 정의한다 */
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--page); color: var(--ink);
   font: 14px/1.55 "Pretendard", "Malgun Gothic", "Apple SD Gothic Neo", system-ui, sans-serif; }
@@ -404,10 +445,13 @@ button:disabled { opacity: .5; cursor: default; }
 .drop .btns { margin-top: 16px; display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
 .status { margin-top: 14px; min-height: 22px; font-size: 13px; }
 .status.err { color: var(--crit); }
-.status .bar { height: 4px; border-radius: 2px; background: var(--line, #ddd); margin: 6px auto 0; max-width: 320px; overflow: hidden; }
+.status .bar { height: 4px; border-radius: 2px; background: var(--grid); margin: 6px auto 0; max-width: 320px; overflow: hidden; }
 .status .bar i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .2s; }
 .status .cancel { margin-left: 8px; font-size: 12px; padding: 2px 10px; }
-.chip-old { --c: var(--muted, #888); }
+.chip-old { --c: var(--muted); }
+.status .note { color: var(--muted); }
+#listStatus { margin: 0 0 10px; }
+#listStatus:empty { display: none; }
 .spin { display: inline-block; width: 14px; height: 14px; border: 2px solid var(--grid);
   border-top-color: var(--accent); border-radius: 50%; animation: s 0.8s linear infinite; vertical-align: -2px; margin-right: 6px; }
 @keyframes s { to { transform: rotate(360deg); } }
@@ -482,6 +526,7 @@ __UI_CSS__
       <div class="list-controls"><input id="historySearch" type="search" placeholder="호스트명, 시리얼, 파일 검색" aria-label="분석 기록 검색">
         <select id="historyFilter" aria-label="분석 기록 필터"><option value="all">전체 리포트</option><option value="critical">심각 항목 포함</option><option value="warning">주의 항목 포함</option></select></div>
     </div>
+    <div class="status err" id="listStatus" role="status" aria-live="polite"></div>
     <div class="list" id="list"><div class="empty">불러오는 중…</div></div>
   </section>
 
@@ -511,7 +556,11 @@ $('theme').onclick = () => {
   try { localStorage.setItem('serverlog-theme',r.dataset.theme); } catch(e) {}
 };
 $('quit').onclick = async () => {
-  try { await fetch('/api/shutdown', {method: 'POST', headers: H}); } catch (e) {}
+  if (busy) { alert('분석이 진행 중입니다. 끝난 뒤에 종료하세요.'); return; }
+  try {
+    const r = await fetch('/api/shutdown', {method: 'POST', headers: H});
+    if (r.status === 409) { alert((await r.json()).error); return; }
+  } catch (e) {}
   document.body.innerHTML = '<div class="wrap"><h1>분석기를 종료했습니다.</h1>' +
     '<p class="sub">다시 쓰려면 바로가기를 더블클릭하세요. 이 탭은 닫아도 됩니다.</p></div>';
 };
@@ -558,15 +607,24 @@ function renderList() {
       <div class="actions">
         <a href="/reports/${encodeURIComponent(i.id)}.html">열기</a>
         <a href="/reports/${encodeURIComponent(i.id)}.html?download=1">저장</a>
-        <button type="button" data-del="${escH(i.id)}">삭제</button>
+        <button type="button" data-del="${escH(i.id)}" data-label="${escH(i.host || i.serial || i.name)}" aria-label="${escH(i.host || i.serial || i.name)} 리포트 삭제">삭제</button>
       </div>
     </div>`;
   }).join('');
   list.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
+    if (!confirm(`'${b.dataset.label}' 리포트를 삭제할까요?\n삭제하면 되돌릴 수 없습니다.`)) return;
+    $('listStatus').textContent = '';
     b.disabled = true;
-    await fetch('/api/reports/delete', {method: 'POST', headers: {...H, 'Content-Type': 'application/json'},
-      body: JSON.stringify({id: b.dataset.del})});
-    loadList();
+    try {
+      const r = await fetch('/api/reports/delete', {method: 'POST', headers: {...H, 'Content-Type': 'application/json'},
+        body: JSON.stringify({id: b.dataset.del})});
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
+      loadList();
+    } catch (e) {
+      // 업로드 진행 영역을 덮지 않도록 목록 위의 별도 영역에 알린다
+      b.disabled = false;
+      $('listStatus').textContent = '삭제하지 못했습니다: ' + e.message;
+    }
   });
 }
 $('historySearch').addEventListener('input',renderList);
@@ -587,7 +645,7 @@ function groupItems(entries) {
     const name = cut < 0 ? '' : path.slice(0, cut);
     const rel = cut < 0 ? path : path.slice(cut + 1);
     if (!wanted(rel)) continue;
-    if (!groups.has(name)) groups.set(name, {});
+    if (!groups.has(name)) groups.set(name, Object.create(null));
     groups.get(name)[rel] = file;
   }
   return [...groups.entries()].map(([name, files]) => ({name: name || 'upload', files}));
@@ -606,6 +664,8 @@ function toB64(file) {
 let currentXhr = null, cancelled = false;
 function post(url, body, json, onProgress) {
   return new Promise((ok, fail) => {
+    // 마지막 파일을 읽는 동안 취소를 눌렀으면 보내지 않는다
+    if (cancelled) { fail(new Error('취소했습니다.')); return; }
     const x = new XMLHttpRequest();
     currentXhr = x;
     x.open('POST', url);
@@ -616,35 +676,51 @@ function post(url, body, json, onProgress) {
     x.onload = () => {
       currentXhr = null;
       let data;
-      try { data = JSON.parse(x.responseText); } catch (e) { data = {error: '서버 응답을 읽을 수 없습니다.'}; }
+      try { data = JSON.parse(x.responseText); } catch (e) { fail(new Error('서버 응답을 읽을 수 없습니다.')); return; }
       if (x.status >= 200 && x.status < 300) ok(data); else fail(new Error(data.error || x.statusText));
     };
     x.onerror = () => { currentXhr = null; fail(new Error('서버에 연결할 수 없습니다.')); };
-    x.onabort = () => { currentXhr = null; fail(new Error('취소했습니다.')); };
+    // 업로드가 막 끝난 순간에 취소하면 서버는 이미 분석을 시작했을 수 있다
+    x.onabort = () => { currentXhr = null; fail(new Error('취소했습니다. 서버에 이미 도착한 자료는 분석이 끝나면 목록에 나타날 수 있습니다.')); };
     x.send(body);
   });
 }
 const fmtMB = n => n >= 1048576 ? (n / 1048576).toFixed(1) + 'MB' : Math.max(1, Math.round(n / 1024)) + 'KB';
+// 진행 표시는 한 번만 만들고 값만 바꾼다. 매번 새로 만들면 취소 버튼의 키보드 포커스가 사라진다.
 function progress(i, total, label, stage, ratio) {
   const text = {read: '파일 읽는 중', upload: '업로드 중', analyze: '서버에서 압축 해제·분석 중'}[stage];
   const pct = stage === 'analyze' ? 100 : Math.round((ratio || 0) * 100);
-  setStatus(`<span class="spin"></span>${i + 1}/${total} ${text}${stage === 'analyze' ? '' : ' ' + pct + '%'}: ${escH(label)}` +
-    `<button type="button" class="cancel" id="cancelJob">취소</button>` +
-    `<div class="bar"><i style="width:${pct}%"></i></div>`);
-  $('cancelJob').onclick = () => { cancelled = true; if (currentXhr) currentXhr.abort(); };
+  if (!$('progText')) {
+    setStatus('<span class="spin"></span><span id="progText" tabindex="-1"></span>' +
+      '<button type="button" class="cancel" id="cancelJob">취소</button>' +
+      '<div class="note" id="progNote" hidden>업로드가 끝나 서버에서 분석하고 있습니다. 이 단계는 취소할 수 없습니다.</div>' +
+      '<div class="bar" role="progressbar" aria-label="진행률" aria-valuemin="0" aria-valuemax="100"><i id="progBar"></i></div>');
+    $('cancelJob').onclick = () => { cancelled = true; if (currentXhr) currentXhr.abort(); };
+  }
+  $('progText').textContent = `${i + 1}/${total} ${text}${stage === 'analyze' ? '' : ' ' + pct + '%'}: ${label}`;
+  $('progBar').style.width = pct + '%';
+  $('progBar').parentNode.setAttribute('aria-valuenow', pct);
+  // 업로드가 끝나면 서버 분석은 멈출 수 없으므로 취소 버튼을 숨기고 그 사실을 알린다
+  const serverSide = stage === 'analyze';
+  // 포커스가 있던 취소 버튼을 숨기면 키보드 위치를 잃으므로 진행 문구로 옮긴다
+  if (serverSide && document.activeElement === $('cancelJob')) $('progText').focus();
+  $('cancelJob').hidden = serverSide;
+  $('progNote').hidden = !serverSide;
 }
 function setBusy(on) {
   busy = on;
   ['pickDir', 'pickFile'].forEach(id => $(id).disabled = on);
 }
 
+const MAX_UPLOAD = 1024 * 1024 * 1024;  // 서버 한도와 같게 (1GB)
 async function processAll(entries) {
   if (busy) return;
   const loose = entries.filter(e => !e.path.includes('/'));
-  let jobs, skipped = 0;
+  let jobs, skipped = 0, tooBig = [];
   if (loose.length === 1 && entries.length === 1 && isArchive(loose[0].file.name)) {
     // 압축 파일 하나만 놓았으면 그대로 보낸다 (큰 파일도 부담 없이)
     const a = loose[0];
+    if (a.file.size > MAX_UPLOAD) tooBig.push(`${a.file.name} (${fmtMB(a.file.size)})`);
     jobs = [{label: `${a.file.name} (${fmtMB(a.file.size)})`, run: p =>
       post('/api/analyze/archive?name=' + encodeURIComponent(a.file.name), a.file, false, p)}];
   } else {
@@ -654,18 +730,28 @@ async function processAll(entries) {
     jobs = groups.map(g => {
       const list = Object.values(g.files), size = list.reduce((n, f) => n + f.size, 0);
       const name = g.name === 'upload' ? Object.keys(g.files).join(', ') : g.name;
+      // 폴더 업로드는 파일마다 Base64(4/3 배, 패딩 포함)로 바꾸고 경로·시각을 JSON 으로 붙여 보낸다
+      const wire = Object.entries(g.files).reduce((n, [rel, f]) =>
+        n + 4 * Math.ceil(f.size / 3) + new Blob([rel]).size * 2 + 40, 256);
+      if (wire > MAX_UPLOAD) tooBig.push(`${name} (${fmtMB(size)})`);
       return {label: `${name} (파일 ${list.length}개, ${fmtMB(size)})`,
         run: async p => {
-          const files = {};
+          const files = Object.create(null), mtimes = Object.create(null);
           let k = 0;
           for (const [rel, f] of Object.entries(g.files)) {
             if (cancelled) throw new Error('취소했습니다.');
             p('read', k++ / list.length);
             files[rel] = await toB64(f);
+            mtimes[rel] = f.lastModified;  // 연도 없는 syslog 의 연도 추정에 쓴다
           }
-          return post('/api/analyze/folder', JSON.stringify({name: g.name, files}), true, p);
+          return post('/api/analyze/folder', JSON.stringify({name: g.name, files, mtimes}), true, p);
         }};
     });
+  }
+  if (tooBig.length) {
+    setStatus('업로드 한도(1GB)를 넘습니다: ' + tooBig.map(escH).join(', ') +
+      '<br>폴더는 압축(.tgz/.zip)해서 올리면 더 크게 올릴 수 있고, CLI(<span class="mono">python serverlog.py</span>)는 한도가 없습니다.', true);
+    return;
   }
   if (!jobs.length) {
     setStatus('지원하는 BMC 덤프나 OS 로그를 찾지 못했습니다. 지원 형식: ' +
@@ -679,15 +765,23 @@ async function processAll(entries) {
     if (cancelled) { errors.push(`${escH(job.label)}: 취소했습니다.`); continue; }
     const p = (stage, ratio) => progress(i, jobs.length, job.label, stage, ratio);
     p('read', 0);
-    try { done.push(...(await job.run(p)).items); }
+    try {
+      const res = await job.run(p);
+      if (!res || !Array.isArray(res.items)) throw new Error('서버 응답 형식이 올바르지 않습니다.');
+      done.push(...res.items);
+    }
     catch (e) { errors.push(`${escH(job.label)}: ${escH(e.message)}`); }
   }
-  setBusy(false);
-  await loadList();
-  if (done.length === 1 && !errors.length && !skipped) { location.href = `/reports/${encodeURIComponent(done[0].id)}.html`; return; }
-  setStatus((done.length ? `${done.length}건 분석 완료. 아래 목록에서 여세요.` : '') +
-    (skipped ? `<br>분석에 쓰지 않는 파일 ${skipped}개는 올리지 않았습니다.` : '') +
-    (errors.length ? '<br>실패: ' + errors.join('<br>') : ''), errors.length > 0);
+  // 목록 갱신과 결과 표시(또는 리포트로 이동)가 끝날 때까지 새 작업을 받지 않는다
+  try {
+    await loadList();
+    if (done.length === 1 && !errors.length && !skipped) { location.href = `/reports/${encodeURIComponent(done[0].id)}.html`; return; }
+    setStatus((done.length ? `${done.length}건 분석 완료. 아래 목록에서 여세요.` : '') +
+      (skipped ? `<br>분석에 쓰지 않는 파일 ${skipped}개는 올리지 않았습니다.` : '') +
+      (errors.length ? '<br>실패: ' + errors.join('<br>') : ''), errors.length > 0);
+  } finally {
+    setBusy(false);
+  }
 }
 
 // 끌어다 놓은 폴더를 재귀로 펼친다
@@ -714,6 +808,7 @@ const drop = $('drop');
 addEventListener('dragover', e => e.preventDefault());
 addEventListener('drop', e => e.preventDefault());
 drop.addEventListener('drop', async e => {
+  if (busy) { alert('분석이 진행 중입니다. 끝난 뒤에 다시 놓으세요.'); return; }
   const items = [...e.dataTransfer.items].map(i => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
   setStatus('<span class="spin"></span>파일 목록을 읽는 중…');
   const entries = (await Promise.all(items.map(it => readEntry(it, '')))).flat();

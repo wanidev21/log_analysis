@@ -70,7 +70,7 @@ R_USER_POWER = re.compile(
     r"(by user (?!system)|pushbutton|power button|chassis control)|Attempting to .* by user", re.I)
 R_BMC_RESET_USER = re.compile(r"Management Controller .*reset was initiated by user", re.I)
 R_PHYSICAL = re.compile(r"Phy(sical)? Presence", re.I)
-R_POWER_ON_ACTION = re.compile(r"powered-?up|Power(ed)? ?On", re.I)
+R_POWER_ON_ACTION = re.compile(r"powered-?up|Power(ed)? ?On\b", re.I)
 R_EXPLICIT_ON = re.compile(r"Host Power has been turned on|powered-?up|powered on", re.I)
 R_FW_UPDATE = re.compile(r"Flash of .* succeeded|firmware (update|flash)|update of .*firmware", re.I)
 R_RESOLVE = re.compile(r"no longer|returned to|deasserted|\bdeassert|recovered|back to normal|"

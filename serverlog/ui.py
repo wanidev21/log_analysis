@@ -1,24 +1,28 @@
 """웹 화면과 독립 HTML 리포트가 공유하는 화면 스타일. 외부 자원 없이 동작한다."""
 
-CSS = r"""
-:root {
- --page:#f1f5f8;--surface:#fff;--ink:#152b3c;--ink-2:#4d6475;--muted:#687f90;
- --grid:#e3eaf0;--axis:#c4d1db;--border:#dde6ed;--accent:#087f8c;--accent-bg:#e8f5f4;
- --crit:#cf4555;--warn:#bd7a14;--good:#168268;--info:#7991a1;--serious:#b57932;
- --crit-bg:#fdf0f2;--warn-bg:#fff7e8;--nav:#132c3e;--shadow:0 8px 30px rgba(20,46,64,.04);
-}
-@media(prefers-color-scheme:dark){:root:not([data-theme=light]){
- --page:#101e29;--surface:#192c39;--ink:#e2edf3;--ink-2:#b0c4d1;--muted:#94acbc;
- --grid:#2b4352;--axis:#506b7d;--border:#304957;--accent:#56cccb;--accent-bg:#183c43;
- --crit:#fa8291;--warn:#edbd70;--good:#6bd1ad;--info:#91aab9;--serious:#e5b170;
- --crit-bg:#3a2631;--warn-bg:#382f23;--nav:#0e1d28;--shadow:none;
-}}
-:root[data-theme=dark]{
- --page:#101e29;--surface:#192c39;--ink:#e2edf3;--ink-2:#b0c4d1;--muted:#94acbc;
- --grid:#2b4352;--axis:#506b7d;--border:#304957;--accent:#56cccb;--accent-bg:#183c43;
- --crit:#fa8291;--warn:#edbd70;--good:#6bd1ad;--info:#91aab9;--serious:#e5b170;
- --crit-bg:#3a2631;--warn-bg:#382f23;--nav:#0e1d28;--shadow:none;
-}
+# 테마 색은 여기 한 곳에서만 정의한다. 웹 화면과 리포트는 이 CSS 를 그대로 넣는다.
+# --muted 는 작은 보조 글자에 쓰이므로 밝은 테마에서 페이지 바탕 대비 4.5:1 이상을 유지한다.
+LIGHT_VARS = (
+    "--page:#f1f5f8;--surface:#fff;--ink:#152b3c;--ink-2:#4d6475;--muted:#5a7080;"
+    "--grid:#e3eaf0;--axis:#c4d1db;--border:#dde6ed;--accent:#087f8c;--accent-bg:#e8f5f4;"
+    "--crit:#cf4555;--warn:#bd7a14;--good:#168268;--info:#7991a1;--serious:#b57932;"
+    "--crit-bg:#fdf0f2;--warn-bg:#fff7e8;--nav:#132c3e;--shadow:0 8px 30px rgba(20,46,64,.04);")
+DARK_VARS = (
+    "--page:#101e29;--surface:#192c39;--ink:#e2edf3;--ink-2:#b0c4d1;--muted:#94acbc;"
+    "--grid:#2b4352;--axis:#506b7d;--border:#304957;--accent:#56cccb;--accent-bg:#183c43;"
+    "--crit:#fa8291;--warn:#edbd70;--good:#6bd1ad;--info:#91aab9;--serious:#e5b170;"
+    "--crit-bg:#3a2631;--warn-bg:#382f23;--nav:#0e1d28;--shadow:none;")
+
+THEME_CSS = (
+    ":root{%s}\n"
+    "@media screen and (prefers-color-scheme:dark){:root:not([data-theme=light]){%s}}\n"
+    "@media screen{:root[data-theme=dark]{%s}}\n"
+    # 인쇄는 화면 테마와 상관없이 흰 종이에 맞는 밝은 색으로 찍는다
+    "@media print{:root,:root[data-theme]{%s}}\n" % (LIGHT_VARS, DARK_VARS, DARK_VARS, LIGHT_VARS))
+
+CSS = THEME_CSS + r"""
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+.print-only{display:none}
 html{scroll-behavior:smooth;scroll-padding-top:84px}
 body{font-family:'Segoe UI','Malgun Gothic','Apple SD Gothic Neo',sans-serif;line-height:1.65;letter-spacing:-.02em}
 button,input,select{font:inherit}button,a,input,select{touch-action:manipulation}
@@ -78,7 +82,7 @@ footer{margin-top:26px;font-size:11px;color:var(--muted);line-height:1.8}.report
 @media(max-width:900px){.app-sidebar{display:none}.app-main{margin-left:0}.upload-grid{grid-template-columns:minmax(0,1fr) 220px}.topbar{margin-bottom:23px}.page-heading h1{font-size:27px}}
 @media(max-width:620px){.wrap{padding:18px 16px 35px}.upload-grid{grid-template-columns:1fr}.workflow-card{display:none}.page-heading h1{font-size:24px}.page-heading .sub{font-size:12px}.topbar{gap:8px;margin-bottom:22px}.version{display:none}.breadcrumb{font-size:11px}.toolbar{gap:5px}.toolbar button{font-size:11px;padding:5px 9px}.drop{padding:24px 16px 13px}.drop .big{font-size:16px}.section-head{align-items:stretch}.list-controls{width:100%}.list-controls input{flex:1;width:150px;min-width:0}.list-controls select{max-width:140px}.card{grid-template-columns:1fr;padding:15px}.actions{margin-top:6px}.incident-metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.incident-metric strong{font-size:26px}.report-heading h1{font-size:23px}.report-main section{padding:18px 15px}.report-main .cols-2{grid-template-columns:minmax(0,1fr)}.report-main .f-critical{margin-left:-15px;margin-right:-15px;padding-left:15px;padding-right:15px}.report-main .finding{gap:8px}.report-main .flow-notes{padding-left:25px}.inc{padding:13px 12px}.inc-title{font-size:13px}.inc-verdict{font-size:12px}.report-main .controls input[type=search]{min-width:0}.report-main .tip{white-space:normal;max-width:260px}.report-main .grid{grid-template-columns:minmax(0,1fr)}.report-main .mono{font-size:10px}.report-nav{gap:5px}.report-nav a{font-size:10px;padding:5px 8px}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*,*:before,*:after{animation:none!important;transition:none!important}}
-@media print{.app-sidebar,.topbar,.report-nav{display:none!important}.app-main{margin:0}.wrap{max-width:none;padding:0}.report-main section,.incident-metric{box-shadow:none}.system-info{display:block}.system-info>section{display:block!important}body{background:white;color:black}}
+@media print{.app-sidebar,.topbar,.report-nav{display:none!important}.app-main{margin:0}.wrap{max-width:none;padding:0}.report-main section,.incident-metric{box-shadow:none}.system-info{display:block}.system-info>section{display:block!important}body{background:white;color:black}.print-only{display:block}}
 """
 
 BRAND = '<span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>'

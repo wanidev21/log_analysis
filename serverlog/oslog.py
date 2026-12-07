@@ -40,7 +40,7 @@ LAST_LINE = re.compile(
 # 웹 업로드에서 받는 OS 로그 파일 ('*' 는 경로 구분자를 넘지 않음, 경로 끝부분과 비교)
 UPLOAD_PATTERNS = [
     "sosreport*.tar.xz", "sosreport*.tar.gz", "sosreport*.tar.bz2",
-    "*messages*", "*secure*", "*syslog*", "*kern*log*", "*dmesg*",
+    "*messages*", "*secure*", "*syslog*", "*kern*log*", "*auth.log*", "*dmesg*",
     "sos_commands/systemd/timedatectl", "sos_commands/hardware/dmidecode", "sos_commands/general/hostname",
     "sos_commands/kernel/uname_-a", "sos_commands/last/last", "sos_commands/last/last_reboot",
     "etc/redhat-release", "etc/os-release", "etc/hostname", "version.txt",
@@ -50,7 +50,7 @@ AUTO_LOGIN_MIN = 50  # 분석 기간 안에 이보다 많이 반복된 (계정, 
 
 OS_FILE_NAME = re.compile(r"(messages|syslog|kern\.?log|secure|auth\.log|dmesg)", re.I)
 SOS_KEEP = re.compile(
-    r"^[^/]+/(var/log/(messages|secure|syslog|kern\.log)[^/]*"
+    r"^[^/]+/(var/log/(messages|secure|syslog|kern\.log|auth\.log)[^/]*"
     r"|sos_commands/(systemd/timedatectl|hardware/dmidecode|general/hostname|kernel/uname_-a|last/last(_reboot)?)"
     r"|etc/(redhat-release|os-release|hostname)|version\.txt)$")
 
@@ -219,7 +219,7 @@ def load(sources, ref_utc=None, reference_dates=None):
         logdir = os.path.join(s["path"], "var", "log")
         if os.path.isdir(logdir):
             for fn in sorted(os.listdir(logdir)):
-                if re.match(r"(messages|secure|syslog|kern\.log)", fn):
+                if re.match(r"(messages|secure|syslog|kern\.log|auth\.log)", fn):
                     files.append({"type": "syslog", "path": os.path.join(logdir, fn), "group": g,
                                   "label": "sosreport:var/log/" + fn})
         for rel in ("sos_commands/last/last_reboot", "sos_commands/last/last"):
@@ -290,6 +290,13 @@ def _parse_syslog(text, ref, f, g):
     for line in text.splitlines():
         m = SYSLOG_CLASSIC.match(line)
         if m:
+            # 있을 수 없는 날짜(Feb 30, 모르는 월 이름 등)는 연도 추정의 월 순서를 흐트러뜨리므로 뺀다.
+            # 2000년은 윤년이라 Feb 29 는 남는다.
+            try:
+                datetime(2000, MONTHS[m.group(1)], int(m.group(2)),
+                         int(m.group(3)), int(m.group(4)), int(m.group(5)))
+            except (KeyError, ValueError):
+                continue
             raw.append(("c", m))
             continue
         m = SYSLOG_RFC.match(line)
@@ -301,9 +308,11 @@ def _parse_syslog(text, ref, f, g):
     for t, m in raw:
         try:
             if t == "c":
-                ts = datetime(years[yi], MONTHS.get(m.group(1), 1), int(m.group(2)),
-                              int(m.group(3)), int(m.group(4)), int(m.group(5)))
+                # 날짜가 잘못된 줄에서도 순번을 넘겨야 뒤의 줄들이 제 연도를 받는다
+                year = years[yi]
                 yi += 1
+                ts = datetime(year, MONTHS.get(m.group(1), 1), int(m.group(2)),
+                              int(m.group(3)), int(m.group(4)), int(m.group(5)))
                 host, proc, msg, utc = m.group(6), m.group(7), m.group(8), None
             else:
                 aware = datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S")

@@ -363,25 +363,7 @@ HTML_TEMPLATE = r"""<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title}</title>
 <style>
-:root {{
-  --page: #f9f9f7; --surface: #fcfcfb; --ink: #0b0b0b; --ink-2: #52514e; --muted: #898781;
-  --grid: #e1e0d9; --axis: #c3c2b7; --border: rgba(11,11,11,0.10);
-  --crit: #d03b3b; --warn: #fab219; --serious: #ec835a; --good: #0ca30c; --info: #898781;
-  --crit-bg: rgba(208,59,59,0.08); --warn-bg: rgba(250,178,25,0.12); --accent: #2a78d6;
-  --accent-bg: rgba(42,120,214,0.08);
-}}
-@media (prefers-color-scheme: dark) {{
-  :root:not([data-theme="light"]) {{
-    --page: #0d0d0d; --surface: #1a1a19; --ink: #f0efec; --ink-2: #c3c2b7; --muted: #898781;
-    --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.10);
-    --crit-bg: rgba(208,59,59,0.16); --warn-bg: rgba(250,178,25,0.12); --accent: #3987e5;
-  }}
-}}
-:root[data-theme="dark"] {{
-  --page: #0d0d0d; --surface: #1a1a19; --ink: #f0efec; --ink-2: #c3c2b7; --muted: #898781;
-  --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.10);
-  --crit-bg: rgba(208,59,59,0.16); --warn-bg: rgba(250,178,25,0.12); --accent: #3987e5;
-}}
+/* 테마 색(--page, --ink 등)은 serverlog/ui.py 에서 정의한다 */
 * {{ box-sizing: border-box; }}
 body {{ margin: 0; background: var(--page); color: var(--ink);
   font: 14px/1.55 "Pretendard", "Malgun Gothic", "Apple SD Gothic Neo", system-ui, sans-serif; }}
@@ -497,6 +479,11 @@ th {{ white-space: nowrap; }}.sev::before {{ content: ""; display: inline-block;
 .controls label {{ font-size: 13px; color: var(--ink-2); white-space: nowrap; }}
 .controls button {{ padding: 6px 10px; border-radius: 8px; border: 1px solid var(--axis); background: var(--page);
   color: var(--ink); font: inherit; font-size: 13px; cursor: pointer; }}
+.controls select {{ padding: 6px 8px; border-radius: 8px; border: 1px solid var(--axis); background: var(--page);
+  color: var(--ink); font-size: 13px; max-width: 220px; }}
+.more-row {{ text-align: center; margin-top: 10px; }}
+.more-row button {{ padding: 6px 14px; border-radius: 8px; border: 1px solid var(--axis); background: var(--page);
+  color: var(--ink); font-size: 13px; cursor: pointer; }}
 .scroll {{ max-height: 520px; overflow: auto; border: 1px solid var(--grid); border-radius: 8px; }}
 .cols-2 {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 20px; }}
 details summary {{ cursor: pointer; color: var(--ink-2); margin: 4px 0 8px; }}
@@ -505,7 +492,7 @@ footer {{ color: var(--muted); font-size: 12px; margin-top: 24px; }}
 footer ul {{ columns: 2; padding-left: 18px; }}
 .theme-btn {{ float: right; }}
 @media (max-width: 640px) {{ footer ul {{ columns: 1; }} .f-critical {{ margin: 0 -12px; padding: 12px; }} section {{ padding: 16px 12px; }} }}
-@media print {{ .controls, .theme-btn {{ display: none; }} .scroll {{ max-height: none; }} }}
+@media print {{ .controls, .theme-btn, .more-row {{ display: none; }} .scroll {{ max-height: none; }} }}
 {ui_css}
 </style>
 <script>try {{ const t=localStorage.getItem('serverlog-theme'); if(t==='light'||t==='dark')document.documentElement.dataset.theme=t; }} catch(e) {{}}</script>
@@ -555,7 +542,7 @@ footer ul {{ columns: 2; padding-left: 18px; }}
   </div>
   <div class="chart" id="chart"><svg id="chartSvg" role="img" aria-label="기간별 이벤트 수 누적 막대 차트"></svg>
     <div class="tip" id="tip"></div></div>
-  <div class="hint">막대를 클릭하면 아래 전체 이벤트 표가 그 기간으로 필터링됩니다.</div>
+  <div class="hint">막대를 클릭하거나, 아래 전체 이벤트 표의 '기간' 목록에서 고르면 그 기간으로 필터링됩니다.</div>
 </section>
 
 <section>
@@ -569,19 +556,23 @@ footer ul {{ columns: 2; padding-left: 18px; }}
 <section id="events">
   <h2>전체 이벤트 <small>총 {n_events}건 · 이벤트 로그 + 감사 로그 통합</small></h2>
   <div class="controls">
+    <label class="sr-only" for="q">이벤트 검색</label>
     <input type="search" id="q" placeholder="메시지, 이벤트 ID 검색">
+    <label>기간 <select id="rangeSel"><option value="">전체 기간</option></select></label>
     <label><input type="checkbox" class="sevf" value="E" checked> Error</label>
     <label><input type="checkbox" class="sevf" value="W" checked> Warning</label>
     <label><input type="checkbox" class="sevf" value="I" checked> Info</label>
     <label><input type="checkbox" id="audit" checked> 감사 로그 포함</label>
     <label><input type="checkbox" id="osbox" checked> OS 로그 포함</label>
     <button type="button" id="reset">필터 초기화</button>
-    <span class="small" id="count"></span>
+    <span class="small" id="count" role="status" aria-live="polite" tabindex="-1"></span>
   </div>
+  <p class="print-only small" id="printNote"></p>
   <div class="scroll"><table>
     <thead><tr><th>시각 (UTC)</th><th>등급</th><th>ID</th><th>메시지</th></tr></thead>
     <tbody id="evBody"></tbody>
   </table></div>
+  <div class="more-row"><button type="button" id="more" hidden></button></div>
 </section>
 
 <section>
@@ -657,8 +648,27 @@ const DATA = {data_json};
   const osBox = document.getElementById('osbox');
   const countEl = document.getElementById('count');
   const SEV = {{E: 'Error', W: 'Warning', I: 'Info'}};
-  let range = null;
+  const moreBtn = document.getElementById('more');
+  const rangeSel = document.getElementById('rangeSel');
+  const printNote = document.getElementById('printNote');
+  const PAGE = 2000;
+  let range = null, limit = PAGE;
   const escH = s => String(s).replace(/[&<>"]/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}}[c]));
+  const rangeLabel = b => b.start === b.end ? b.start : `${{b.start}} ~ ${{b.end}}`;
+
+  // 타임라인 막대와 같은 기간을 키보드로도 고를 수 있게 목록을 만든다
+  DATA.buckets.forEach((b, i) => {{
+    const o = document.createElement('option');
+    o.value = String(i);
+    o.textContent = `${{rangeLabel(b)}} (${{b.E + b.W + b.I}}건)`;
+    rangeSel.appendChild(o);
+  }});
+  function setRange(i) {{
+    const b = i === '' ? null : DATA.buckets[+i];
+    range = b ? [b.start, b.end] : null;
+    rangeSel.value = b ? String(i) : '';
+    limit = PAGE; render();
+  }}
 
   function render() {{
     const sev = new Set([...document.querySelectorAll('.sevf:checked')].map(x => x.value));
@@ -667,24 +677,51 @@ const DATA = {data_json};
       sev.has(e.s) && (auditBox.checked || e.k !== 'audit') && (osBox.checked || e.k !== 'os') &&
       (!term || e.m.toLowerCase().includes(term) || e.id.toLowerCase().includes(term)) &&
       (!range || (e.t.slice(0, 10) >= range[0] && e.t.slice(0, 10) <= range[1])));
-    const shown = rows.slice(0, 2000);
+    const shown = rows.slice(0, limit);
     body.innerHTML = shown.map(e =>
       `<tr><td class="mono">${{e.t}}</td><td><span class="sev s-${{e.s}}">${{SEV[e.s]}}</span></td>` +
       `<td class="mono">${{escH(e.id || '-')}}</td><td>${{escH(e.m)}}${{e.k === 'audit' ? ' <span class="small">[감사]</span>' : e.k === 'os' ? ' <span class="src src-os">OS</span>' : ''}}</td></tr>`
     ).join('') || '<tr><td colspan="4" class="empty">조건에 맞는 이벤트가 없습니다.</td></tr>';
-    countEl.textContent = `${{rows.length}}건` + (rows.length > shown.length ? ' (처음 2000건 표시)' : '') +
+    const rest = rows.length - shown.length;
+    countEl.textContent = `${{rows.length}}건` + (rest > 0 ? ` (처음 ${{shown.length}}건 표시)` : '') +
       (range ? ` · 기간 ${{range[0]}} ~ ${{range[1]}}` : '');
+    moreBtn.hidden = rest <= 0;
+    moreBtn.textContent = `${{Math.min(PAGE, rest)}}건 더 보기 (남은 ${{rest}}건)`;
+    // 인쇄물에는 필터 UI 가 빠지므로, 어떤 조건으로 몇 건이 찍혔는지 적어 둔다
+    const conds = [];
+    if (term) conds.push(`검색어 "${{q.value.trim()}}"`);
+    if (sev.size < 3) conds.push('등급 ' + [...sev].map(s => SEV[s]).join('·'));
+    if (!auditBox.checked) conds.push('감사 로그 제외');
+    if (!osBox.checked) conds.push('OS 로그 제외');
+    if (range) conds.push(`기간 ${{range[0]}} ~ ${{range[1]}}`);
+    printNote.textContent = (conds.length ? '적용한 필터: ' + conds.join(', ') + ' · ' : '') +
+      `인쇄한 이벤트 ${{shown.length}}건 / 조건에 맞는 ${{rows.length}}건 / 전체 ${{DATA.events.length}}건`;
   }}
-  q.addEventListener('input', render);
-  auditBox.addEventListener('change', render);
-  osBox.addEventListener('change', render);
-  document.querySelectorAll('.sevf').forEach(x => x.addEventListener('change', render));
+  const refilter = () => {{ limit = PAGE; render(); }};
+  q.addEventListener('input', refilter);
+  auditBox.addEventListener('change', refilter);
+  osBox.addEventListener('change', refilter);
+  document.querySelectorAll('.sevf').forEach(x => x.addEventListener('change', refilter));
+  rangeSel.addEventListener('change', () => setRange(rangeSel.value));
+  moreBtn.addEventListener('click', () => {{
+    limit += PAGE; render();
+    // 마지막 묶음을 보여 주면 버튼이 사라지므로 키보드 포커스를 건수 표시로 옮긴다
+    if (moreBtn.hidden) countEl.focus();
+  }});
   document.getElementById('reset').addEventListener('click', () => {{
-    q.value = ''; range = null; auditBox.checked = true; osBox.checked = true;
+    q.value = ''; auditBox.checked = true; osBox.checked = true;
     document.querySelectorAll('.sevf').forEach(x => x.checked = true);
-    render();
+    setRange('');
   }});
   render();
+
+  // 인쇄할 때는 접힌 상세 내용도 펼쳐서 찍고, 끝나면 원래대로 접는다
+  let reopened = [];
+  addEventListener('beforeprint', () => {{
+    reopened = [...document.querySelectorAll('details:not([open])')];
+    reopened.forEach(d => d.open = true);
+  }});
+  addEventListener('afterprint', () => {{ reopened.forEach(d => d.open = false); reopened = []; }});
 
   // ---------- 타임라인 차트 (누적 막대)
   const svg = document.getElementById('chartSvg');
@@ -750,7 +787,7 @@ const DATA = {data_json};
       hit.addEventListener('mousemove', ev => showTip(ev, b));
       hit.addEventListener('mouseleave', () => tip.style.display = 'none');
       hit.addEventListener('click', () => {{
-        range = [b.start, b.end]; render();
+        setRange(String(i));
         document.getElementById('events').scrollIntoView({{behavior: 'smooth'}});
       }});
     }});
