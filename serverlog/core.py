@@ -395,13 +395,16 @@ def _parse_date(s):
 
 
 def build_findings(ctx, vendor_kb):
+    from . import flow
     findings = []
     groups = ctx["groups"]
+    stopped_fans = flow.fans_stopped_by_power_off(ctx["events"])
+    fan_total = Counter((e["sev"], e["id"], e["msg"]) for e in ctx["events"] if id(e) in stopped_fans)
 
-    def add(level, title, detail, msg_for_hint=None, evidence=None):
+    def add(level, title, detail, msg_for_hint=None, evidence=None, last=None):
         why, action = knowledge.lookup(msg_for_hint, vendor_kb) if msg_for_hint else (None, None)
         findings.append({"level": level, "title": title, "detail": detail,
-                         "why": why, "action": action, "evidence": evidence or []})
+                         "why": why, "action": action, "evidence": evidence or [], "last": last})
 
     ref = ctx["system"]["collected"] or ctx["ev_last"]
 
@@ -419,8 +422,16 @@ def build_findings(ctx, vendor_kb):
         span = "%s ~ %s" % (fmt_ts(g["first"]), fmt_ts(g["last"]))
         idline = "이벤트 ID: %s" % (g["id"] or "-")
         if g["sev"] == "E":
-            add("critical", g["msg"], "Error 이벤트 %d건 (%s)" % (g["count"], span), g["msg"],
-                [idline] + age_note(g["last"]))
+            detail = "Error 이벤트 %d건 (%s)" % (g["count"], span)
+            if fan_total[(g["sev"], g["id"], g["msg"])] == g["count"]:
+                add("info", g["msg"], detail, evidence=[
+                    idline, "서버 전원이 꺼진 상태에서 난 경고입니다 → 팬이 멈춘 결과이며 고장 근거로 보지 않습니다. "
+                    "전원을 켠 뒤에도 남아 있으면 점검하세요."], last=g["last"])
+                continue
+            old = flow.is_old(g["last"], ref)
+            add("warning" if old else "critical", g["msg"], detail, g["msg"],
+                [idline] + age_note(g["last"]) + (["오래된 오류라 등급을 한 단계 낮췄습니다."] if old else []),
+                last=g["last"])
         elif g["sev"] == "W" and g["count"] >= 5:
             peak_day, peak = g["days"].most_common(1)[0]
             ev = [idline, "발생 일수: %d일, 최다 발생일: %s (%d건)" % (len(g["days"]), peak_day, peak)]
@@ -431,10 +442,10 @@ def build_findings(ctx, vendor_kb):
                 ev.append("복구 이벤트 %d건이 함께 발생 → 상태가 반복적으로 바뀌고 있음(flapping)"
                           % sum(x["count"] for x in recover))
             add("warning", "반복 경고: " + g["msg"], "Warning %d건 (%s)" % (g["count"], span), g["msg"],
-                ev + age_note(g["last"]))
+                ev + age_note(g["last"]), last=g["last"])
         elif g["sev"] == "W":
             add("info", g["msg"], "Warning %d건 (%s)" % (g["count"], span), g["msg"],
-                [idline] + age_note(g["last"]))
+                [idline] + age_note(g["last"]), last=g["last"])
 
     for g in groups:
         if g["sev"] == "I" and re.search(r"(Event Log|SEL) is full|log is full", g["msg"], re.I):
@@ -483,10 +494,13 @@ def build_findings(ctx, vendor_kb):
                 evidence=["벤더 지원 사이트에서 최신 펌웨어를 확인하세요."])
 
     # 센서 (임계치 센서만. discrete 센서는 상태가 비트마스크라 판단하지 않음)
+    host_off = bool(re.search(r"\boff\b", ctx["system"].get("power") or "", re.I))
     for s in ctx["sensors"]:
         if s.get("discrete"):
             continue
         st = s["status"].lower()
+        if host_off and re.search(r"\bFan\b.*\bTach\b", s["name"], re.I):
+            continue  # 전원이 꺼진 서버의 팬 속도는 판단하지 않는다
         if st not in ("ok", "na", ""):
             add("critical" if st in ("cr", "nr") else "warning", "센서 이상: %s" % s["name"],
                 "현재값 %s %s, 상태 %s" % (s["reading"], s["unit"], s["status"]))
@@ -610,8 +624,10 @@ def build_ctx(dump, osd=None, pair_note="", tz_override=None):
     event_findings = build_findings(ctx, dump.get("knowledge", []))
     flow.link_findings(event_findings, ctx["flow"])  # 각 이벤트 뒤에 무엇이 이어졌는지 덧붙임
     # 흐름 분석에서 나온 사건을 같은 등급 안에서 맨 앞에 둔다 (정렬은 안정 정렬)
-    findings = flow.flow_findings(ctx["flow"]) + event_findings
-    findings.sort(key=lambda f: LEVEL_RANK[f["level"]])
+    findings = flow.flow_findings(ctx["flow"], ctx["system"]["collected"] or ctx["ev_last"]) + event_findings
+    # 같은 등급이면 흐름 사건, 현재 상태(시각 없음), 최근에 일어난 이벤트 순서
+    findings.sort(key=lambda f: (LEVEL_RANK[f["level"]], not f.get("flow"),
+                                 -f["last"].timestamp() if f.get("last") else float("-inf")))
     ctx["findings"] = findings
     chart = [e for e in events if e["kind"] == "event"] or [e for e in os_events if e.get("role")]
     ctx["bucket_unit"], ctx["buckets"] = bucket_events(chart)

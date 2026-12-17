@@ -23,6 +23,9 @@ MERGE_GAP = timedelta(minutes=30)      # 이 간격 안의 결과 이벤트는 �
 CLUSTER_GAP = timedelta(minutes=30)    # 경고 묶음을 나누는 간격
 AFTER_LIMIT = timedelta(days=90)       # 다시 켜지는 시점을 찾는 최대 범위
 RESOLVE_LIMIT = timedelta(days=1)
+HANG_LIMIT = timedelta(days=1)         # 멈춤 추정 뒤 다시 켜지는 시점을 찾는 범위
+FATAL_GAP = timedelta(seconds=60)      # 메모리 UE 와 뒤따르는 버스 오류를 한 장애로 보는 간격
+OLD_AFTER = timedelta(days=90)         # 수집 시점보다 이만큼 오래된 문제는 등급을 한 단계 낮춘다
 
 OUTCOME, CAUSE, RESOLVE, ACTION, BOOT, BMC_RESTART, MARK, LOGIN = (
     "outcome", "cause", "resolve", "action", "boot", "bmc", "mark", "login")
@@ -60,9 +63,10 @@ CAT_VERDICT = {
 }
 
 OUTCOME_LABEL = {"power_off": "전원 꺼짐", "power_cycle": "전원 재투입", "reset": "재시작",
-                 "os_fail": "OS 장애", "user_power": "재시작 요청", "os_down": "OS 중단", "os_reboot": "OS 재부팅"}
+                 "os_fail": "OS 장애", "user_power": "재시작 요청", "os_down": "OS 중단", "os_reboot": "OS 재부팅",
+                 "hang": "시스템 멈춤 추정"}
 # 이 결과들은 '꺼졌다가 다시 켜지는' 구간을 만든다 (다시 켜지는 시점을 찾는다)
-DOWN_OUTCOMES = ("power_off", "power_cycle", "os_fail", "os_down", "os_reboot")
+DOWN_OUTCOMES = ("power_off", "power_cycle", "os_fail", "os_down", "os_reboot", "hang")
 
 R_LOG_CLEAR = re.compile(r"Event Log has been cleared|log (has been |was )?cleared", re.I)
 R_USER_POWER = re.compile(
@@ -87,6 +91,30 @@ R_BMC_RESTART = re.compile(r"Management Controller .*(Network Initialization Com
 R_LOGIN = re.compile(r"Remote Login Successful", re.I)
 R_PSU_LOST = re.compile(r"Power Supply (\d+) has lost input", re.I)
 R_PSU_BACK = re.compile(r"Power Supply (\d+) has returned to a Normal Input", re.I)
+
+R_MEM_UE = re.compile(r"uncorrectable (memory )?error .*(memory|DIMM)", re.I)
+R_BUS_UE = re.compile(r"An Uncorrectable Error has occurred on (CPUs|PCIs|DIMMs)\b", re.I)
+R_BUS_OK = re.compile(r"Bus (CPUs|PCIs|DIMMs) has recovered", re.I)
+R_HOST_OFF = re.compile(r"Host Power has been turned off|(server|system) was powered off", re.I)
+R_FAN_LOW = re.compile(r"\bFan\b.*\bTach\b.*going low.*\basserted", re.I)
+
+
+def fans_stopped_by_power_off(events):
+    """서버 전원이 꺼진 상태에서 난 팬 저속 경고들의 id() 집합. 꺼진 팬이 멈춘 것이라 고장 근거가 아니다."""
+    def order(e):
+        # 같은 초에 꺼짐·켜짐이 같이 있으면 켜진 것으로 본다 (실제 팬 고장을 놓치지 않는 쪽)
+        m = e["msg"]
+        return e["ts"], 0 if R_HOST_OFF.search(m) else 1 if R_EXPLICIT_ON.search(m) else 2
+
+    off, out = False, set()
+    for e in sorted((e for e in events if e.get("kind") != "os"), key=order):
+        if R_HOST_OFF.search(e["msg"]):
+            off = True
+        elif R_EXPLICIT_ON.search(e["msg"]):
+            off = False
+        elif off and R_FAN_LOW.search(e["msg"]):
+            out.add(id(e))
+    return out
 
 
 def cause_cat(msg):
@@ -121,7 +149,7 @@ def _recovery_matches(cause, recovery):
 
 def classify(e):
     """(역할, 세부 분류) 또는 None(흐름과 무관)."""
-    if e.get("kind") == "os":  # OS 이벤트는 oslog 가 읽을 때 이미 분류했다
+    if e.get("kind") == "os" or e.get("role"):  # OS 이벤트와 합성한 결과는 이미 분류돼 있다
         return e.get("role")
     m = e["msg"]
     if R_LOG_CLEAR.search(m):
@@ -210,9 +238,10 @@ def analyze_flow(events, collected=None):
     ev = sorted(events, key=lambda e: e["ts"])
     if not ev:
         return {"incidents": [], "patterns": [], "notes": [], "summary": {}}
-    ev = ev + _synthetic_os_outcomes(ev)
+    ev = ev + _synthetic_os_outcomes(ev) + _synthetic_hangs(ev)
     ev.sort(key=lambda e: e["ts"])
-    tagged = [(e, classify(e)) for e in ev]
+    stopped_fans = fans_stopped_by_power_off(ev)
+    tagged = [(e, None if id(e) in stopped_fans else classify(e)) for e in ev]
     times = [e["ts"] for e in ev]
 
     def between(lo, hi, roles=None, lo_incl=True):
@@ -305,6 +334,36 @@ def _synthetic_os_outcomes(ev):
     return out
 
 
+def _synthetic_hangs(ev):
+    """치명적 하드웨어 오류 뒤 재시작·전원 기록이 없으면 '시스템 멈춤 추정' 결과를 만든다.
+
+    BMC 가 자동 재부팅을 하지 않으면 전원이 켜진 채 멈춰서 전원 기록이 남지 않는다.
+    복구 기록이 있거나 PCIe 버스 오류만 있는 경우는 OS 가 견뎠을 수 있어 멈춤으로 보지 않는다.
+    """
+    bmc = [e for e in ev if e.get("kind") != "os"]
+    mem = [e["ts"] for e in bmc if e["sev"] == "E" and R_MEM_UE.search(e["msg"])]
+    recovered = [(m.group(1).lower(), e["ts"]) for e in bmc for m in [R_BUS_OK.search(e["msg"])] if m]
+    ends = [e["ts"] for e in ev for c in [classify(e)]
+            if c and (c[0] == OUTCOME or (c[0] == ACTION and c[1] == "user_power"))]
+    out = []
+    for e in bmc:
+        m = R_BUS_UE.search(e["msg"]) if e["sev"] == "E" else None
+        if not m:
+            continue
+        ts, bus = e["ts"], m.group(1).lower()
+        if bus != "cpus" and not any(timedelta(0) <= ts - t <= FATAL_GAP for t in mem):
+            continue
+        if any(b == bus and timedelta(0) <= t - ts <= FATAL_GAP for b, t in recovered):
+            continue
+        if any(timedelta(0) <= t - ts <= MERGE_GAP for t in ends):
+            continue  # 뒤따르는 전원·재시작 사건이 이 오류를 원인으로 다룬다
+        if out and ts - out[-1]["ts"] <= MERGE_GAP:
+            continue
+        out.append({"ts": ts + timedelta(seconds=1), "sev": "E", "id": "", "kind": "event",
+                    "role": (OUTCOME, "hang"), "msg": "치명적 하드웨어 오류 뒤 재시작 기록 없음 → 시스템 멈춤 추정"})
+    return out
+
+
 def _build_incident(anc, between, ev, nxt_start, explicit_on):
     start, end = anc[0][0]["ts"], anc[-1][0]["ts"]
     before = between(start - LOOKBACK, start, lo_incl=True)
@@ -320,7 +379,10 @@ def _build_incident(anc, between, ev, nxt_start, explicit_on):
     # 마지막 '꺼짐' 이후 다시 켜지는 시점과 그 사이의 일
     offs = [e for e, c in anc if c[0] == OUTCOME and c[1] in DOWN_OUTCOMES]
     off_ts = offs[-1]["ts"] if offs else end
-    limit = min(off_ts + AFTER_LIMIT, nxt_start) if nxt_start else off_ts + AFTER_LIMIT
+    hang = bool(anc) and all(c[1] == "hang" for e, c in anc)
+    limit = off_ts + (HANG_LIMIT if hang else AFTER_LIMIT)
+    if nxt_start:
+        limit = min(limit, nxt_start)
     after_all = [(e, c) for e, c in between(off_ts, limit) if e["ts"] > off_ts]
     # XCC 처럼 꺼진 직후에도 'firmware progress' 를 남기는 장비가 있어서,
     # 명시적인 '전원 켜짐' 기록이 있는 장비는 그것만 부팅으로 본다
@@ -384,7 +446,8 @@ def _build_incident(anc, between, ev, nxt_start, explicit_on):
         dt = (start - be["ts"]).total_seconds()
         headline = "%s ← %s: %s" % (out_label, CAT_LABEL[bc[1]], subject(be["msg"]))
         verdict = "%s %s 뒤 %s. %s" % (
-            short(be["msg"], 90), fmt_dur(dt), "전원이 꺼졌습니다" if offs else "시스템이 재시작됐습니다",
+            short(be["msg"], 90), fmt_dur(dt), "시스템이 멈춘 것으로 추정됩니다" if hang
+            else "전원이 꺼졌습니다" if offs else "시스템이 재시작됐습니다",
             CAT_VERDICT[bc[1]])
         others = Counter(normalize_msg(e["msg"]) for e, c in causes)
         sample = dict((normalize_msg(e["msg"]), e["msg"]) for e, c in causes)
@@ -393,6 +456,12 @@ def _build_incident(anc, between, ev, nxt_start, explicit_on):
             verdict += " 직전 %d분 동안 반복된 경고: %s." % (
                 LOOKBACK.seconds // 60,
                 ", ".join("'%s' %d회" % (short(m, 60), n) for m, n in sorted(rep, key=lambda x: -x[1])))
+        if hang:
+            notes.append("전원 꺼짐·재시작 기록이 없습니다 → 전원이 켜진 채 멈췄을 수 있습니다. 콘솔과 OS 로그로 "
+                         "실제 응답 여부를 확인하세요.")
+            if bc[1] == "memory":
+                notes.append("메모리 오류 직후의 CPU·PCIe 오류는 메모리 오류의 여파일 수 있습니다. 메시지에 나온 DIMM부터 "
+                             "점검하세요.")
         if real_actions:
             notes.append("사용자 조작도 함께 기록돼 있습니다: %s" % _action_summary(real_actions))
     elif kind == "planned":
@@ -487,6 +556,8 @@ def _build_incident(anc, between, ev, nxt_start, explicit_on):
                      "전원 복원 기준" if R_EXPLICIT_ON.search(boot["msg"]) else "BMC 부팅 진행 기록 기준")
             notes.append("%s 중단 구간 %s (%s). 서비스 복구 시각은 별도 확인이 필요합니다."
                          % (basis, fmt_dur(downtime), fmt_ts(boot["ts"])))
+        elif hang:
+            notes.append("이 뒤 24시간 안에 다시 켜진 기록이 없습니다 (그 전에 로그를 수집했을 수도 있습니다).")
         elif nxt_start:
             notes.append("다음 사건(%s) 전까지 다시 켜진 기록이 없습니다. 그 사이 기록이 빠졌을 수 있습니다."
                          % fmt_ts(nxt_start))
@@ -700,8 +771,11 @@ def _interpret_cluster(evs, between):
     span = fmt_dur((last - first).total_seconds()) if last > first else "순간"
     res = between(first, last + RESOLVE_LIMIT, roles=(RESOLVE,))
     ok = all(any(_recovery_matches(cause, recovery) for recovery in res) for cause in evs)
-    return "%s 경고 %d건 (%s 동안), 서비스 중단 기록 없음%s." % (
+    txt = "%s 경고 %d건 (%s 동안), 서비스 중단 기록 없음%s." % (
         main, len(evs), span, ", 복구 기록 있음" if ok else ", 복구 기록 없음")
+    if any(e["sev"] == "E" and R_MEM_UE.search(e["msg"]) for e, c in evs):
+        txt += " 정정 불가 메모리 오류이므로 전원이 켜진 채 OS가 멈췄을 수 있습니다. OS 상태를 확인하세요."
+    return txt
 
 
 def link_findings(findings, flow):
@@ -722,20 +796,30 @@ def link_findings(findings, flow):
                 f["evidence"].append("흐름 분석: %s 직전에도 나타났습니다." % when)
 
 
-def flow_findings(flow):
-    """흐름 분석 결과 중 발견 사항으로 올릴 것."""
+def is_old(last, ref):
+    return bool(last and ref and ref - last >= OLD_AFTER)
+
+
+def flow_findings(flow, ref=None):
+    """흐름 분석 결과 중 발견 사항으로 올릴 것. ref(수집 시점)보다 오래된 사건은 한 등급 낮춘다."""
     out = []
     for i in flow["incidents"]:
         if i["kind"] == "fault":
             level = "critical" if i["confidence"] in ("높음", "중간") else "warning"
+            old = is_old(i["end"], ref)
+            if old:
+                level = "warning" if level == "critical" else "info"
             out.append({"level": level, "title": "흐름: %s (%s)" % (i["headline"], fmt_ts(i["start"])),
                         "detail": i["verdict"], "why": None, "action": None,
-                        "evidence": ["판정 신뢰도: %s" % i["confidence"]] + i["notes"], "flow": True})
+                        "evidence": ["판정 신뢰도: %s" % i["confidence"]] + i["notes"]
+                        + (["수집 시점보다 90일 이상 앞선 사건이라 등급을 한 단계 낮췄습니다."] if old else []),
+                        "flow": True, "last": i["end"]})
     unexplained = [i for i in flow["incidents"] if i["kind"] == "unexplained" and not i.get("work_period")]
     if unexplained:
         out.append({"level": "warning", "title": "흐름: 원인 기록 없는 서비스 중단 %d건" % len(unexplained),
                     "detail": ", ".join(fmt_ts(i["start"]) for i in unexplained[-5:])
                               + (" 외" if len(unexplained) > 5 else ""),
                     "why": None, "action": "OS 로그와 작업 기록으로 원인을 확인하세요.",
-                    "evidence": [n for i in unexplained[-3:] for n in i["notes"][:1]], "flow": True})
+                    "evidence": [n for i in unexplained[-3:] for n in i["notes"][:1]], "flow": True,
+                    "last": unexplained[-1]["end"]})
     return out
