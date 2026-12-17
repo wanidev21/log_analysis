@@ -2,6 +2,7 @@
 
 import html
 import json
+import re
 from collections import Counter
 from datetime import datetime
 
@@ -18,6 +19,126 @@ LEVEL_META = {
 
 def esc(v):
     return html.escape(str(v if v is not None else ""))
+
+
+def _is_os_only(ctx):
+    osi = ctx.get("os")
+    if ctx.get("parser") == "os":
+        return True
+    return bool(osi) and not any(e.get("kind") != "os" for e in ctx["events"]) \
+        and not ctx["firmware"] and not ctx["sensors"]
+
+
+def render_summary(ctx, inc_ids, off=None):
+    """리포트 최상단 핵심 요약 (전원 상태 · 최근 주요 사건 추정 · 심각/주의 건수)."""
+    sysi = ctx["system"]
+    os_only = _is_os_only(ctx)
+    lvl_count = Counter(f["level"] for f in ctx["findings"])
+
+    # (a) 수집 시점 서버 전원 상태
+    power_raw = (sysi.get("power") or "").strip()
+    if not power_raw:
+        power_cls, power_pill, power_val = "is-unknown", "확인 안 됨", "확인 안 됨"
+        power_sub = "OS 로그 단독 분석 (BMC 전원 기록 없음)" if os_only else "수집된 기록에 전원 상태 정보가 없습니다."
+    elif re.search(r"\boff\b|꺼짐", power_raw, re.I):
+        power_cls, power_pill, power_val = "is-off", "! 전원 꺼짐", power_raw
+        power_sub = "수집 시점에 서버 전원이 꺼져 있었습니다."
+    elif re.search(r"\bon\b|켜짐", power_raw, re.I):
+        power_cls, power_pill, power_val = "is-on", "전원 켜짐", power_raw
+        power_sub = "전원 상태만 뜻합니다. OS가 응답하는지는 따로 확인하세요."
+    else:
+        power_cls, power_pill, power_val = "is-unknown", "상태 기록", power_raw
+        power_sub = "수집 시점 기준 기록 값"
+
+    power_html = (
+        '<div class="sum-card sum-power %s">'
+        '<div class="sum-label">수집 시점 서버 전원</div>'
+        '<span class="power-pill">%s</span>'
+        '<div class="sum-value">%s</div>'
+        '<div class="sum-sub">%s</div>'
+        '</div>' % (power_cls, esc(power_pill), esc(power_val), esc(power_sub))
+    )
+
+    # (b) 가장 최근의 장애 추정 또는 원인 미상 사건
+    flow = ctx.get("flow")
+    incs = (flow or {}).get("incidents") or []
+    key_incs = [i for i in incs if i["kind"] in ("fault", "unexplained")]
+    if key_incs:
+        latest = max(key_incs, key=lambda i: i["start"])
+        klabel, kcolor = KIND_META[latest["kind"]]
+        target_id = inc_ids.get(id(latest), "flow")
+        ts_str = "%s UTC%s" % (fmt_ts(latest["start"]), _local(latest["start"], off))
+        inc_html = (
+            '<div class="sum-card sum-incident k-%s" style="--kc:%s">'
+            '<div class="sum-label">최근 주요 사건 (추정)</div>'
+            '<div class="sum-inc-head"><span class="kbadge">%s</span>'
+            '<span class="mono">%s</span></div>'
+            '<div class="sum-value">%s</div>'
+            '<p class="sum-inc-verdict">%s</p>'
+            '<a class="sum-link" href="#%s">해당 사건 보기 &rarr;</a>'
+            '</div>'
+            % (esc(latest["kind"]), kcolor, esc(klabel), esc(ts_str),
+               esc(latest["headline"]), esc(latest["verdict"]), esc(target_id))
+        )
+    elif incs:
+        latest_p = max(incs, key=lambda i: i["start"])
+        target_id = inc_ids.get(id(latest_p), "flow")
+        ts_str = "%s UTC%s" % (fmt_ts(latest_p["start"]), _local(latest_p["start"], off))
+        inc_html = (
+            '<div class="sum-card sum-incident k-none">'
+            '<div class="sum-label">최근 주요 사건 (추정)</div>'
+            '<div class="sum-value">장애 추정·원인 미상 사건 없음</div>'
+            '<div class="sum-sub">계획 작업으로 추정되는 사건 %d건만 확인되었습니다 (최근 %s).</div>'
+            '<a class="sum-link" href="#%s">최근 계획 작업 사건 보기 &rarr;</a>'
+            '</div>' % (len(incs), esc(ts_str), esc(target_id))
+        )
+    elif flow is not None:
+        empty_sub = ("수집된 OS 로그에서 전원 꺼짐·재시작 등의 서비스 중단 사건이 추정되지 않았습니다."
+                     if os_only else
+                     "수집된 기록에서 전원 꺼짐·재시작 등의 서비스 중단 사건이 추정되지 않았습니다.")
+        link_href = "#findings" if ctx["findings"] else "#events"
+        link_text = "발견 사항 보기" if ctx["findings"] else "전체 이벤트 보기"
+        inc_html = (
+            '<div class="sum-card sum-incident k-none">'
+            '<div class="sum-label">최근 주요 사건 (추정)</div>'
+            '<div class="sum-value">확인된 서비스 중단 사건 없음</div>'
+            '<div class="sum-sub">%s</div>'
+            '<a class="sum-link" href="%s">%s &rarr;</a>'
+            '</div>' % (esc(empty_sub), link_href, esc(link_text))
+        )
+    else:
+        inc_html = (
+            '<div class="sum-card sum-incident k-none">'
+            '<div class="sum-label">최근 주요 사건 (추정)</div>'
+            '<div class="sum-value">사건 흐름 분석 결과 없음</div>'
+            '<div class="sum-sub">흐름 분석에 포함된 사건 기록이 없습니다.</div>'
+            '<a class="sum-link" href="#events">전체 이벤트 보기 &rarr;</a>'
+            '</div>'
+        )
+
+    # (c) 발견 사항 심각/주의 건수
+    n_crit = lvl_count["critical"]
+    n_warn = lvl_count["warning"]
+    n_info = lvl_count["info"]
+    f_cls = "has-crit" if n_crit else ("has-warn" if n_warn else "is-clear")
+    f_sub = ("참고 %d건 · 자동 규칙 기준 추정" % n_info if (n_crit or n_warn)
+             else "심각·주의 이상 징후 없음 (참고 %d건)" % n_info)
+    findings_sum_html = (
+        '<div class="sum-card sum-findings %s">'
+        '<div class="sum-label">발견 사항 (심각 / 주의)</div>'
+        '<div class="sum-counts">'
+        '<span class="sum-stat%s">심각 <strong>%d</strong>건</span>'
+        '<span class="sum-stat%s">주의 <strong>%d</strong>건</span>'
+        '</div>'
+        '<div class="sum-sub">%s</div>'
+        '<a class="sum-link" href="#findings">발견 사항 보기 &rarr;</a>'
+        '</div>'
+        % (f_cls, " st-crit" if n_crit else "", n_crit, " st-warn" if n_warn else "", n_warn, esc(f_sub))
+    )
+
+    return ('<section class="exec-summary" id="summary" aria-label="요약">'
+            '<h2>요약</h2><div class="summary-grid">%s%s%s</div></section>'
+            % (power_html, inc_html, findings_sum_html))
 
 
 def render_html(ctx, src_name, nav=""):
@@ -81,16 +202,18 @@ def render_html(ctx, src_name, nav=""):
             if f["why"]:
                 extra += '<p class="why"><b>해설</b> %s</p>' % esc(f["why"])
             if f["action"]:
-                extra += '<p class="why"><b>권장 조치</b> %s</p>' % esc(f["action"])
+                extra += '<p class="why why-action"><b>권장 조치</b> %s</p>' % esc(f["action"])
             if f["evidence"]:
-                extra += "<ul>%s</ul>" % "".join("<li>%s</li>" % esc(x) for x in f["evidence"])
+                extra += '<ul class="f-evidence">%s</ul>' % "".join("<li>%s</li>" % esc(x) for x in f["evidence"])
             items.append(
-                '<li class="finding f-%s"><span class="badge b-%s"><span class="ico">%s</span>%s</span>'
+                '<li class="finding f-%s"><span class="badge b-%s"><span class="ico" aria-hidden="true">%s</span>%s</span>'
                 '<div class="f-body"><div class="f-title">%s</div><div class="f-detail">%s</div>%s</div></li>'
                 % (f["level"], f["level"], icon, label, esc(f["title"]), esc(f["detail"]), extra))
         cnt = Counter(f["level"] for f in ctx["findings"])
         bar = "".join(
-            '<button type="button" class="ff b-%s" data-level="%s" aria-pressed="true">%s %d</button>'
+            '<button type="button" class="ff b-%s" data-level="%s" aria-pressed="true">'
+            '<span class="ff-dot" aria-hidden="true"></span><span>%s</span>'
+            '<span class="ff-cnt">%d</span></button>'
             % (lv, lv, LEVEL_META[lv][0], cnt[lv]) for lv in ("critical", "warning", "info") if cnt[lv])
         findings_html = ('<div class="ffilter" role="group" aria-label="등급별로 보기">%s</div>'
                          '<ul class="findings">%s</ul>' % (bar, "".join(items)))
@@ -139,29 +262,60 @@ def render_html(ctx, src_name, nav=""):
         % (esc(f["file"]), f["lines"], f["errors"], esc((f["first"] or "").replace("T", " ")),
            esc((f["last"] or "").replace("T", " "))) for f in ctx["log_files"])
 
+    flow = ctx.get("flow")
+    incs = (flow or {}).get("incidents") or []
+    inc_ids = {id(inc): "inc-%d" % idx for idx, inc in enumerate(incs, 1)}
+    os_off = (osi or {}).get("tz_offset")
+
+    # 사이드바·모바일 빠른 이동 메뉴는 표시되는 섹션 기준으로 번호를 항상 이어지게 만든다
+    nav_items = [("#summary", "요약")]
+    if flow:
+        nav_items.append(("#flow", "사건 흐름"))
+    nav_items.append(("#findings", "발견 사항"))
+    if osi:
+        nav_items.append(("#oslog", "OS 로그"))
+    nav_items.extend([
+        ("#timeline", "타임라인"),
+        ("#events", "전체 이벤트"),
+        ("#system", "장비·수집 정보"),
+    ])
+    side_nav = "".join(
+        '<a%s href="%s"><b>%02d</b> %s</a>'
+        % (' class="active" aria-current="location"' if idx == 1 else '', href, idx, esc(label))
+        for idx, (href, label) in enumerate(nav_items, 1))
+    quick_nav = "".join(
+        '<a%s href="%s">%s</a>'
+        % (' class="active" aria-current="location"' if idx == 1 else '', href, esc(label))
+        for idx, (href, label) in enumerate(nav_items, 1))
+
+    if _is_os_only(ctx):
+        eyebrow = "OS LOG INCIDENT REPORT"
+    elif osi:
+        eyebrow = "BMC + OS INCIDENT REPORT"
+    else:
+        eyebrow = "BMC INCIDENT REPORT"
+
     data = {
         "unit": ctx["bucket_unit"],
         "buckets": ctx["buckets"],
         "incidents": [{"d": i["start"].strftime("%Y-%m-%d"), "k": i["kind"], "h": i["headline"]}
-                      for i in (ctx.get("flow") or {}).get("incidents", [])],
+                      for i in incs],
         "events": [{"t": fmt_ts(e["ts"]), "s": e["sev"], "id": e["id"], "m": e["msg"], "k": e["kind"]}
                    for e in events],
     }
     data_json = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
     files_used = "".join("<li class='mono'>%s</li>" % esc(f) for f in sorted(set(ctx["files_used"])))
-    sm = (ctx.get("flow") or {}).get("summary") or {}
-    metrics = "".join('<div class="incident-metric"%s><label>%s</label><strong>%d</strong></div>' % (
-        ' style="--mc:var(%s)"' % color if color else '', label, sm.get(key, 0))
-        for key, label, color in (("incidents", "전체 사건", ""), ("fault", "장애 추정", "--crit"),
-                                  ("planned", "계획 작업", "--accent"), ("unexplained", "원인 미상", "--serious")))
 
     return HTML_TEMPLATE.format(
         nav=nav,
-        ui_css=UI_CSS, brand=BRAND, incident_metrics=metrics,
-        os_nav='<a href="#oslog"><b>03</b> OS 로그</a>' if osi else '',
-        os_quick='<a href="#oslog">OS 로그</a>' if osi else '',
-        flow_section=render_flow(ctx.get("flow"), (ctx.get("os") or {}).get("tz_offset")),
-        os_section=render_os(ctx.get("os")),
+        ui_css=UI_CSS,
+        brand=BRAND,
+        side_nav=side_nav,
+        quick_nav=quick_nav,
+        eyebrow=eyebrow,
+        summary_section=render_summary(ctx, inc_ids, os_off),
+        flow_section=render_flow(flow, os_off, inc_ids),
+        os_section=render_os(osi),
         title=esc("%s 로그 분석" % title_host),
         host=esc(title_host),
         src=esc(src_name),
@@ -200,7 +354,7 @@ def _local(ts, off):
     return " · 현지 %s (%s)" % ((ts + off).strftime("%m-%d %H:%M:%S"), fmt_offset(off))
 
 
-def _incident_card(i, open_chain, off=None):
+def _incident_card(i, open_chain, off=None, anchor_id=None):
     label, color = KIND_META[i["kind"]]
     conf = '<span>판정 신뢰도 %s</span>' % esc(i["confidence"]) if i["confidence"] else ""
     work = "<span>· 작업 기간</span>" if i.get("work_period") else ""
@@ -208,33 +362,46 @@ def _incident_card(i, open_chain, off=None):
     rows = []
     for r in i["chain"]:
         if "gap" in r:
-            rows.append('<tr><td colspan="5" class="small">… %d행 생략 …</td></tr>' % r["gap"])
+            rows.append(
+                '<tr class="chain-gap"><td class="chain-rel"></td>'
+                '<td class="chain-rail" aria-hidden="true"></td>'
+                '<td class="chain-main">… %d행 생략 …</td></tr>' % r["gap"])
             continue
         extra = ""
         if r["count"] > 1:
             extra = ' <span class="small">×%d (%s ~ %s)</span>' % (
                 r["count"], fmt_ts(r["first"])[5:], fmt_ts(r["last"])[5:])
+        src_val = r.get("src", "BMC")
+        sev_label = SEV_LABEL.get(r["sev"], r["sev"])
         rows.append(
-            '<tr class="%s"><td class="mono num">%s</td><td><span class="src src-%s">%s</span></td>'
-            '<td><span class="role role-%s">%s</span></td>'
-            '<td><span class="sev s-%s"></span></td><td>%s%s</td></tr>'
-            % ("anchor" if r["is_anchor"] else "", esc(r["rel"]), r.get("src", "BMC").lower(), r.get("src", "BMC"),
-               r["role"], esc(r["role_label"]), r["sev"], esc(r["msg"]), extra))
+            '<tr class="%s"><td class="chain-rel">%s</td>'
+            '<td class="chain-rail"><span class="sev s-%s" title="%s"><span class="sr-only">%s</span></span></td>'
+            '<td class="chain-main"><div class="chain-entry">'
+            '<span class="chain-meta"><span class="src src-%s">%s</span>'
+            '<span class="role role-%s">%s</span></span>'
+            '<span class="chain-msg">%s%s</span></div></td></tr>'
+            % ("anchor" if r["is_anchor"] else "", esc(r["rel"]),
+               esc(r["sev"]), esc(sev_label), esc(sev_label),
+               esc(src_val.lower()), esc(src_val),
+               esc(r["role"]), esc(r["role_label"]),
+               esc(r["msg"]), extra))
     chain = ('<details %s><summary>사건 전후 흐름 (%d행, 기준 = %s)</summary><div class="tbl-wrap">'
              '<table class="chain"><tbody>%s</tbody></table></div></details>'
              % ("open" if open_chain else "", len(i["chain"]), esc(fmt_ts(i["start"])), "".join(rows)))
-    return ('<div class="inc k-%s" style="--kc:%s"><div class="inc-head"><span class="kbadge">%s</span>'
+    id_attr = ' id="%s"' % esc(anchor_id) if anchor_id else ""
+    return ('<div class="inc k-%s"%s style="--kc:%s"><div class="inc-head"><span class="kbadge">%s</span>'
             '<span class="mono">%s UTC%s</span>%s%s</div><div class="inc-title">%s</div>'
             '<p class="inc-verdict">%s</p>%s%s</div>'
-            % (i["kind"], color, esc(label), esc(fmt_ts(i["start"])), esc(_local(i["start"], off)), conf, work,
-               esc(i["headline"]),
-               esc(i["verdict"]), '<ul class="inc-notes">%s</ul>' % notes if notes else "", chain))
+            % (esc(i["kind"]), id_attr, color, esc(label), esc(fmt_ts(i["start"])), esc(_local(i["start"], off)),
+               conf, work, esc(i["headline"]), esc(i["verdict"]),
+               '<ul class="inc-notes">%s</ul>' % notes if notes else "", chain))
 
 
-def render_flow(flow, off=None):
+def render_flow(flow, off=None, inc_ids=None):
     if not flow:
         return ""
     from .flow import fmt_dur
+    inc_ids = inc_ids or {}
     sm = flow["summary"]
     incs = flow["incidents"]
     order = {"fault": 0, "unexplained": 1, "planned": 2}
@@ -245,19 +412,28 @@ def render_flow(flow, off=None):
     main.sort(key=lambda i: (order[i["kind"]], -i["start"].timestamp()))
     side.sort(key=lambda i: -i["start"].timestamp())
 
-    chips = [
-        "서비스 중단 %d건" % sm.get("incidents", 0),
-        "장애 추정 %d" % sm.get("fault", 0),
-        "원인 미상 %d" % sm.get("unexplained", 0),
-        "계획 작업 %d" % sm.get("planned", 0),
-    ]
+    # 사건 건수는 지표 카드 한 곳에만 표시하고, 추가 참고 지표만 칩으로 붙인다
+    metrics = "".join(
+        '<div class="incident-metric"%s><label>%s</label><strong>%d</strong></div>' % (
+            ' style="--mc:var(%s)"' % color if color else '', label, sm.get(key, 0))
+        for key, label, color in (
+            ("incidents", "전체 사건", ""),
+            ("fault", "장애 추정", "--crit"),
+            ("unexplained", "원인 미상", "--serious"),
+            ("planned", "계획 작업", "--accent"),
+        ))
+    extra_chips = []
     if sm.get("ac_loss"):
-        chips.append("AC 전원 끊김 추정 %d" % sm["ac_loss"])
+        extra_chips.append("AC 전원 끊김 추정 %d건" % sm["ac_loss"])
     if sm.get("downtime"):
-        chips.append("기록상 꺼져 있던 시간 합계 %s" % fmt_dur(sm["downtime"]))
+        extra_chips.append("기록상 꺼져 있던 시간 합계 %s" % fmt_dur(sm["downtime"]))
+
     out = ['<section id="flow"><h2>사건 흐름 분석 <small>결과 이벤트(전원 꺼짐·재시작 등)를 기준으로 '
-           '직전 원인과 이후 복구 과정을 엮어 판정</small></h2>',
-           '<div class="flow-sum">%s</div>' % "".join('<span class="chip">%s</span>' % esc(c) for c in chips)]
+           '직전 원인과 이후 복구 과정을 엮어 추정 판정</small></h2>',
+           '<div class="incident-metrics">%s</div>' % metrics]
+    if extra_chips:
+        out.append('<div class="flow-sum">%s</div>'
+                   % "".join('<span class="chip">%s</span>' % esc(c) for c in extra_chips))
     if flow["notes"]:
         out.append('<details class="flow-context"><summary>분석 범위·작업 기간 참고 사항</summary>'
                    '<ul class="flow-notes">%s</ul></details>'
@@ -275,18 +451,19 @@ def render_flow(flow, off=None):
             groups.append(seen[key])
     for g in groups:
         if len(g) == 1:
-            out.append(_incident_card(g[0], open_chain=g[0]["kind"] == "fault", off=off))
+            out.append(_incident_card(g[0], open_chain=g[0]["kind"] == "fault", off=off,
+                                      anchor_id=inc_ids.get(id(g[0]))))
             continue
         label, color = KIND_META[g[0]["kind"]]
         starts = sorted(i["start"] for i in g)
         out.append('<details class="inc-group k-%s" style="--kc:%s"><summary><span class="kbadge">%s</span> '
                    '<b>%s</b> <span class="small">%d건 · %s ~ %s UTC</span></summary>%s</details>'
-                   % (g[0]["kind"], color, esc(label), esc(g[0]["headline"]), len(g),
+                   % (esc(g[0]["kind"]), color, esc(label), esc(g[0]["headline"]), len(g),
                       esc(fmt_ts(starts[0])[:10]), esc(fmt_ts(starts[-1])[:10]),
-                      "".join(_incident_card(i, False, off) for i in g)))
+                      "".join(_incident_card(i, False, off, anchor_id=inc_ids.get(id(i))) for i in g)))
     if side:
         out.append('<details class="more"><summary>계획 작업·작업 기간 사건 %d건 펼치기</summary>%s</details>'
-                   % (len(side), "".join(_incident_card(i, False, off) for i in side)))
+                   % (len(side), "".join(_incident_card(i, False, off, anchor_id=inc_ids.get(id(i))) for i in side)))
     if flow["patterns"]:
         rows = "".join(
             '<tr><td class="mono">%s<br>~ %s</td><td>%s</td><td class="num">%d</td>'
@@ -363,136 +540,90 @@ HTML_TEMPLATE = r"""<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title}</title>
 <style>
-/* 테마 색(--page, --ink 등)은 serverlog/ui.py 에서 정의한다 */
+/* 테마 색(--page, --ink 등)과 공통 토큰은 serverlog/ui.py 에서 정의한다 */
 * {{ box-sizing: border-box; }}
-body {{ margin: 0; background: var(--page); color: var(--ink);
-  font: 14px/1.55 "Pretendard", "Malgun Gothic", "Apple SD Gothic Neo", system-ui, sans-serif; }}
-.wrap {{ max-width: 1200px; margin: 0 auto; padding: 24px 16px 64px; }}
-header h1 {{ font-size: 24px; margin: 0 0 4px; }}
-header .sub {{ color: var(--ink-2); font-size: 13px; }}
-section {{ background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
-  padding: 20px; margin-top: 20px; }}
-h2 {{ font-size: 17px; margin: 0 0 12px; }}
-h2 small {{ font-weight: normal; color: var(--muted); font-size: 13px; margin-left: 6px; }}
+body {{ margin: 0; background: var(--page); color: var(--ink); }}
+section {{ background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg);
+  padding: var(--space-5); margin-top: var(--space-5); }}
 dl.grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
   gap: 10px 24px; margin: 0; }}
-.kv dt {{ color: var(--muted); font-size: 12px; }}
-.kv dd {{ margin: 0; word-break: break-all; }}
-.tiles {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px;
-  margin-top: 20px; }}
-.tile {{ background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }}
-.tile-label {{ color: var(--ink-2); font-size: 12px; }}
-.tile-value {{ font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; }}
-.tile-sub {{ color: var(--muted); font-size: 12px; min-height: 1em; }}
+.kv dt {{ color: var(--muted); font-size: var(--text-xs); }}
+.kv dd {{ margin: 0; word-break: break-all; font-size: var(--text-sm); }}
+.tiles {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: var(--space-3);
+  margin-top: var(--space-5); }}
+.tile {{ background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-3) var(--space-4); }}
+.tile-label {{ color: var(--ink-2); font-size: var(--text-xs); }}
+.tile-value {{ font-size: 24px; font-weight: 700; font-variant-numeric: tabular-nums; }}
+.tile-sub {{ color: var(--muted); font-size: var(--text-xs); min-height: 1em; }}
 .tile.t-crit {{ border-left: 4px solid var(--crit); }}
 .tile.t-warn {{ border-left: 4px solid var(--warn); }}
-.findings {{ list-style: none; margin: 0; padding: 0; }}
-.finding {{ display: flex; gap: 12px; padding: 12px 0; border-top: 1px solid var(--grid); }}
-.finding:first-child {{ border-top: 0; }}
-.badge {{ flex: none; display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 8px;
-  border-radius: 12px; font-size: 12px; font-weight: 600; border: 1px solid var(--border); }}
-.badge .ico {{ display: inline-grid; place-items: center; width: 16px; height: 16px; border-radius: 50%;
-  font-size: 10px; color: #fff; }}
-.b-critical .ico {{ background: var(--crit); }}
-.b-warning .ico {{ background: var(--warn); color: #0b0b0b; }}
-.b-info .ico {{ background: var(--info); }}
-.f-critical {{ background: var(--crit-bg); margin: 0 -20px; padding: 12px 20px; }}
-.f-title {{ font-weight: 600; }}
-.f-detail {{ color: var(--ink-2); font-size: 13px; }}
-.why {{ margin: 6px 0 0; font-size: 13px; }}
-.why b {{ color: var(--ink-2); margin-right: 6px; }}
-.finding ul {{ margin: 6px 0 0; padding-left: 18px; color: var(--ink-2); font-size: 13px; }}
-.legend {{ display: flex; gap: 16px; flex-wrap: wrap; font-size: 12px; color: var(--ink-2); margin-bottom: 8px; }}
+.legend {{ display: flex; gap: var(--space-4); flex-wrap: wrap; font-size: var(--text-xs); color: var(--ink-2); margin-bottom: var(--space-2); }}
 .legend span.mk::before {{ width: 0; height: 0; border-radius: 0; background: none;
   border-left: 5px solid transparent; border-right: 5px solid transparent; border-top: 8px solid var(--c); }}
-.flow-sum {{ display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }}
-.flow-sum .chip {{ font-size: 13px; padding: 3px 10px; border-radius: 12px; border: 1px solid var(--border); }}
-.flow-notes {{ margin: 0 0 14px; padding: 10px 14px 10px 30px; background: var(--page); border-radius: 8px;
-  color: var(--ink-2); font-size: 13px; }}
-.inc {{ border: 1px solid var(--border); border-left: 4px solid var(--kc); border-radius: 8px;
-  padding: 12px 14px; margin-bottom: 12px; }}
-.inc-head {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px; color: var(--ink-2); }}
-.kbadge {{ font-weight: 700; font-size: 12px; padding: 1px 8px; border-radius: 10px; color: #fff; background: var(--kc); }}
-.k-unexplained .kbadge {{ color: #0b0b0b; }}
-.inc-title {{ font-weight: 700; margin: 6px 0 4px; }}
-.inc-verdict {{ margin: 0 0 6px; }}
-.inc-notes {{ margin: 0 0 6px; padding-left: 18px; color: var(--ink-2); font-size: 13px; }}
-table.chain td {{ padding: 4px 8px; }}
-table.chain .sev {{ min-width: 0; }}
-table.chain td:nth-child(1) {{ width: 1%; white-space: nowrap; }}
-table.chain td:nth-child(2), table.chain td:nth-child(3) {{ width: 1%; }}
-table.chain tr.anchor td {{ background: var(--accent-bg); font-weight: 600; }}
-.role {{ display: inline-block; font-size: 11px; padding: 0 6px; border-radius: 8px; border: 1px solid var(--border);
-  white-space: nowrap; color: var(--ink-2); }}
-.role-cause {{ border-color: var(--warn); }}
-.role-outcome {{ border-color: var(--crit); color: var(--ink); }}
-.role-action, .role-login {{ border-color: var(--accent); }}
-.role-resolve, .role-boot {{ border-color: var(--good); }}
-.src {{ display: inline-block; font-size: 10px; font-weight: 700; padding: 0 5px; border-radius: 4px;
+.role {{ display: inline-block; font-size: var(--text-xs); padding: 1px 7px; border-radius: var(--radius-sm); border: 1px solid var(--border);
+  white-space: nowrap; color: var(--ink-2); background: var(--surface); }}
+.role-cause {{ border-color: var(--warn); color: var(--warn); }}
+.role-outcome {{ border-color: var(--crit); color: var(--crit); font-weight: 600; }}
+.role-action, .role-login {{ border-color: var(--accent); color: var(--accent); }}
+.role-resolve, .role-boot {{ border-color: var(--good); color: var(--good); }}
+.src {{ display: inline-block; font-size: var(--text-xs); font-weight: 700; padding: 1px 6px; border-radius: var(--radius-sm);
   color: var(--ink-2); background: var(--page); border: 1px solid var(--border); }}
-.src-os {{ color: var(--accent); }}
-details.more > summary {{ margin-top: 6px; }}
-.inc-group {{ border: 1px solid var(--border); border-left: 4px solid var(--kc); border-radius: 8px;
-  padding: 10px 14px; margin-bottom: 12px; }}
+.src-os {{ color: var(--accent); border-color: var(--accent); background: var(--accent-bg); }}
+details.more > summary {{ margin-top: var(--space-2); }}
+.inc-group {{ border: 1px solid var(--border); border-left: 4px solid var(--kc); border-radius: var(--radius-md);
+  padding: var(--space-3) var(--space-4); margin-bottom: var(--space-3); background: var(--surface); }}
 .inc-group > summary {{ cursor: pointer; }}
-.inc-group[open] > summary {{ margin-bottom: 10px; }}
-.inc-group .inc {{ margin-left: 4px; }}
-.ffilter {{ display: flex; gap: 6px; flex-wrap: wrap; margin: 0 0 8px; }}
-.ffilter .ff {{ font-size: 12px; padding: 2px 10px; border-radius: 12px; cursor: pointer; }}
-.ffilter .ff[aria-pressed="false"] {{ opacity: .45; text-decoration: line-through; }}
-.finding.f-hide {{ display: none; }}
-@media print {{ .ffilter {{ display: none; }} .finding.f-hide {{ display: flex; }}
-  }}
+.inc-group[open] > summary {{ margin-bottom: var(--space-3); }}
+.inc-group .inc {{ margin-left: var(--space-1); }}
+@media print {{ .ffilter {{ display: none; }} .finding.f-hide {{ display: flex; }} }}
 .legend span::before {{ content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 2px;
   margin-right: 6px; vertical-align: -1px; background: var(--c); }}
 .chart {{ position: relative; }}
 .chart svg {{ display: block; width: 100%; height: 240px; }}
 .chart .grid line {{ stroke: var(--grid); }}
-.chart .axis text {{ fill: var(--muted); font-size: 11px; }}
+.chart .axis text {{ fill: var(--muted); font-size: var(--text-xs); }}
 .chart .baseline {{ stroke: var(--axis); }}
 .chart .hit {{ fill: transparent; cursor: pointer; }}
 .chart .hit:hover {{ fill: var(--grid); fill-opacity: .5; }}
 .tip {{ position: absolute; pointer-events: none; background: var(--surface); color: var(--ink);
-  border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 12px;
-  box-shadow: 0 4px 16px rgba(0,0,0,.12); white-space: nowrap; display: none; z-index: 2; }}
-.tip .row {{ display: flex; justify-content: space-between; gap: 16px; }}
+  border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-2) 10px; font-size: var(--text-xs);
+  box-shadow: var(--shadow-tip); white-space: nowrap; display: none; z-index: 2; }}
+.tip .row {{ display: flex; justify-content: space-between; gap: var(--space-4); }}
 .tip .row i {{ display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; }}
-.hint {{ color: var(--muted); font-size: 12px; margin-top: 6px; }}
+.hint {{ color: var(--muted); font-size: var(--text-xs); margin-top: 6px; }}
 .tbl-wrap {{ overflow-x: auto; }}
-table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
-th, td {{ text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--grid); vertical-align: top; }}
-th {{ color: var(--ink-2); font-weight: 600; position: sticky; top: 0; background: var(--surface); }}
+table {{ width: 100%; border-collapse: collapse; font-size: var(--text-sm); }}
+th, td {{ text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--grid); vertical-align: top; }}
+th {{ color: var(--ink-2); font-weight: 600; position: sticky; top: 0; background: var(--surface); white-space: nowrap; }}
 td.num, th.num {{ text-align: right; font-variant-numeric: tabular-nums; }}
-.mono {{ font-family: Consolas, "D2Coding", ui-monospace, monospace; font-size: 12px; white-space: nowrap; }}
-.small {{ font-size: 11px; color: var(--muted); }}
-.sev {{ display: inline-block; min-width: 62px; font-size: 12px; font-weight: 600; white-space: nowrap; }}
-th {{ white-space: nowrap; }}.sev::before {{ content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+.mono {{ font-family: var(--font-mono); font-size: var(--text-xs); white-space: nowrap; }}
+.small {{ font-size: var(--text-xs); color: var(--muted); }}
+.sev {{ display: inline-block; min-width: 62px; font-size: var(--text-xs); font-weight: 600; white-space: nowrap; }}
+.sev::before {{ content: ""; display: inline-block; width: 8px; height: 8px; border-radius: var(--radius-pill);
   margin-right: 6px; background: var(--info); }}
 .s-E::before {{ background: var(--crit); }}
 .s-W::before {{ background: var(--warn); }}
 .row-crit td {{ background: var(--crit-bg); }}
 .row-warn td {{ background: var(--warn-bg); }}
 .row-muted td {{ color: var(--muted); }}
-.controls {{ display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-bottom: 10px; }}
-.controls input[type=search] {{ flex: 1 1 260px; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--axis);
-  background: var(--page); color: var(--ink); font: inherit; }}
-.controls label {{ font-size: 13px; color: var(--ink-2); white-space: nowrap; }}
-.controls button {{ padding: 6px 10px; border-radius: 8px; border: 1px solid var(--axis); background: var(--page);
-  color: var(--ink); font: inherit; font-size: 13px; cursor: pointer; }}
-.controls select {{ padding: 6px 8px; border-radius: 8px; border: 1px solid var(--axis); background: var(--page);
-  color: var(--ink); font-size: 13px; max-width: 220px; }}
-.more-row {{ text-align: center; margin-top: 10px; }}
-.more-row button {{ padding: 6px 14px; border-radius: 8px; border: 1px solid var(--axis); background: var(--page);
-  color: var(--ink); font-size: 13px; cursor: pointer; }}
-.scroll {{ max-height: 520px; overflow: auto; border: 1px solid var(--grid); border-radius: 8px; }}
-.cols-2 {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 20px; }}
-details summary {{ cursor: pointer; color: var(--ink-2); margin: 4px 0 8px; }}
-.empty {{ color: var(--muted); }}
-footer {{ color: var(--muted); font-size: 12px; margin-top: 24px; }}
+.controls {{ display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-4); align-items: center; margin-bottom: var(--space-3); }}
+.controls input[type=search] {{ flex: 1 1 260px; min-height: var(--btn-h); padding: 0 var(--space-3); border-radius: var(--radius-md); border: 1px solid var(--axis);
+  background: var(--page); color: var(--ink); font-size: var(--text-sm); }}
+.controls label {{ font-size: var(--text-sm); color: var(--ink-2); white-space: nowrap; }}
+.controls button {{ padding: 0 var(--space-3); min-height: var(--btn-h); border-radius: var(--radius-md); border: 1px solid var(--axis); background: var(--page);
+  color: var(--ink); font-size: var(--text-sm); cursor: pointer; }}
+.controls select {{ min-height: var(--btn-h); padding: 0 var(--space-2); border-radius: var(--radius-md); border: 1px solid var(--axis); background: var(--page);
+  color: var(--ink); font-size: var(--text-sm); max-width: 240px; }}
+.more-row {{ text-align: center; margin-top: var(--space-3); }}
+.more-row button {{ padding: 0 var(--space-4); min-height: var(--btn-h); border-radius: var(--radius-md); border: 1px solid var(--axis); background: var(--page);
+  color: var(--ink); font-size: var(--text-sm); cursor: pointer; }}
+.scroll {{ max-height: 520px; overflow: auto; border: 1px solid var(--grid); border-radius: var(--radius-md); }}
+.cols-2 {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: var(--space-5); }}
+details summary {{ cursor: pointer; color: var(--ink-2); margin: var(--space-1) 0 var(--space-2); }}
+.empty {{ color: var(--muted); font-size: var(--text-sm); }}
 footer ul {{ columns: 2; padding-left: 18px; }}
-.theme-btn {{ float: right; }}
-@media (max-width: 640px) {{ footer ul {{ columns: 1; }} .f-critical {{ margin: 0 -12px; padding: 12px; }} section {{ padding: 16px 12px; }} }}
-@media print {{ .controls, .theme-btn, .more-row {{ display: none; }} .scroll {{ max-height: none; }} }}
+@media (max-width: 640px) {{ footer ul {{ columns: 1; }} }}
+@media print {{ .controls, .more-row {{ display: none; }} .scroll {{ max-height: none; }} }}
 {ui_css}
 </style>
 <script>try {{ const t=localStorage.getItem('serverlog-theme'); if(t==='light'||t==='dark')document.documentElement.dataset.theme=t; }} catch(e) {{}}</script>
@@ -502,10 +633,7 @@ footer ul {{ columns: 2; padding-left: 18px; }}
   <a class="app-brand" href="#report-top">{brand}<span>ServerLog</span></a>
   <div class="sidebar-caption">ANALYSIS REPORT</div>
   <div class="side-label">분석 리포트</div>
-  <nav class="side-links"><a class="active" href="#flow"><b>01</b> 사건 흐름</a>
-    <a href="#findings"><b>02</b> 발견 사항</a>{os_nav}
-    <a href="#timeline"><b>04</b> 타임라인</a><a href="#events"><b>05</b> 전체 이벤트</a>
-    <a href="#system"><b>06</b> 장비·수집 정보</a></nav>
+  <nav class="side-links">{side_nav}</nav>
   <div class="side-bottom">분석 근거를 함께 확인하세요.<br>판정은 수집된 기록에 따른 추정입니다.</div>
 </aside>
 <main class="app-main report-main">
@@ -514,12 +642,12 @@ footer ul {{ columns: 2; padding-left: 18px; }}
   <div class="toolbar"><span class="version">v{version}</span><button type="button" id="themeBtn">테마 전환</button></div></div>
 {nav}
 <header class="page-heading report-heading">
-  <div class="eyebrow">BMC + OS INCIDENT REPORT</div>
+  <div class="eyebrow">{eyebrow}</div>
   <h1>{host}</h1>
   <div class="sub">원본 <span class="mono">{src}</span><br>생성 {gen} · 모든 사건 시각은 UTC 기준</div>
 </header>
-<div class="incident-metrics">{incident_metrics}</div>
-<nav class="report-nav" aria-label="빠른 이동"><a href="#flow">사건 흐름</a><a href="#findings">발견 사항</a>{os_quick}<a href="#timeline">타임라인</a><a href="#events">전체 이벤트</a><a href="#system">장비 정보</a></nav>
+{summary_section}
+<nav class="report-nav" aria-label="빠른 이동">{quick_nav}</nav>
 {flow_section}
 <section id="findings">
   <h2>발견 사항 <small>자동 규칙 기반 · 최종 판단은 엔지니어가 확인</small></h2>
@@ -627,6 +755,8 @@ footer ul {{ columns: 2; padding-left: 18px; }}
 <script>
 const DATA = {data_json};
 (function () {{
+  const reduceMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+
   // 발견 사항 등급 필터: 누른 등급을 숨기거나 다시 보인다
   document.querySelectorAll('.ffilter .ff').forEach(b => b.addEventListener('click', () => {{
     const on = b.getAttribute('aria-pressed') !== 'true';
@@ -640,6 +770,57 @@ const DATA = {data_json};
     root.dataset.theme = dark ? 'light' : 'dark';
     try {{ localStorage.setItem('serverlog-theme',root.dataset.theme); }} catch(e) {{}}
   }});
+
+  // 접힌 상세 영역 안의 사건·장비 정보로 이동할 때 자동으로 펼친다
+  function revealTarget(id) {{
+    if (!id) return;
+    const target = document.getElementById(id);
+    if (!target) return;
+    let cur = target;
+    while (cur) {{
+      if (cur.tagName === 'DETAILS') cur.open = true;
+      cur = cur.parentElement;
+    }}
+  }}
+  document.querySelectorAll('a[href^="#"]').forEach(a => a.addEventListener('click', () => {{
+    const id = a.getAttribute('href').slice(1);
+    revealTarget(id);
+  }}));
+  if (location.hash) revealTarget(location.hash.slice(1));
+  addEventListener('hashchange', () => revealTarget(location.hash.slice(1)));
+
+  // 스크롤 위치에 따라 현재 메뉴 표시 (aria-current)
+  const navLinks = [...document.querySelectorAll('.side-links a[href^="#"], .report-nav a[href^="#"]')];
+  const secIds = [...new Set(navLinks.map(a => a.getAttribute('href').slice(1)))];
+  const secs = secIds.map(id => document.getElementById(id)).filter(Boolean);
+  function setActiveNav(id) {{
+    if (!id) return;
+    navLinks.forEach(a => {{
+      const on = a.getAttribute('href') === '#' + id;
+      a.classList.toggle('active', on);
+      if (on) a.setAttribute('aria-current', 'location');
+      else a.removeAttribute('aria-current');
+    }});
+  }}
+  function updateSpy() {{
+    if (!secs.length) return;
+    const atBottom = window.scrollY > 0 && window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4;
+    if (atBottom) {{ setActiveNav(secs[secs.length - 1].id); return; }}
+    let chosen = secs[0].id;
+    for (const s of secs) {{
+      if (s.getBoundingClientRect().top <= 120) chosen = s.id;
+    }}
+    setActiveNav(chosen);
+  }}
+  navLinks.forEach(a => a.addEventListener('click', () => setActiveNav(a.getAttribute('href').slice(1))));
+  let spyTick = false;
+  addEventListener('scroll', () => {{
+    if (!spyTick) {{
+      spyTick = true;
+      requestAnimationFrame(() => {{ spyTick = false; updateSpy(); }});
+    }}
+  }}, {{passive: true}});
+  updateSpy();
 
   // ---------- 이벤트 표
   const body = document.getElementById('evBody');
@@ -788,7 +969,7 @@ const DATA = {data_json};
       hit.addEventListener('mouseleave', () => tip.style.display = 'none');
       hit.addEventListener('click', () => {{
         setRange(String(i));
-        document.getElementById('events').scrollIntoView({{behavior: 'smooth'}});
+        document.getElementById('events').scrollIntoView({{behavior: reduceMotion() ? 'auto' : 'smooth'}});
       }});
     }});
     el('line', {{class: 'baseline', x1: L, x2: W - R, y1: T + ph, y2: T + ph}}, svg);

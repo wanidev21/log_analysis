@@ -426,54 +426,28 @@ INDEX_HTML = r"""<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>서버 로그 분석기</title>
 <style>
-/* 테마 색(--page, --ink 등)은 serverlog/ui.py 에서 정의한다 */
+/* 테마 색(--page, --ink 등)과 공통 토큰은 serverlog/ui.py 에서 정의한다 */
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--page); color: var(--ink);
-  font: 14px/1.55 "Pretendard", "Malgun Gothic", "Apple SD Gothic Neo", system-ui, sans-serif; }
-.wrap { max-width: 960px; margin: 0 auto; padding: 32px 16px 64px; }
-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-h1 { font-size: 22px; margin: 0; }
-.sub { color: var(--ink-2); font-size: 13px; }
-button { font: inherit; font-size: 13px; padding: 7px 12px; border-radius: 8px; cursor: pointer;
+body { margin: 0; background: var(--page); color: var(--ink); }
+.sub { color: var(--ink-2); font-size: var(--text-sm); }
+button { font: inherit; font-size: var(--text-sm); padding: 0 var(--space-3); min-height: var(--btn-h); border-radius: var(--radius-md); cursor: pointer;
   border: 1px solid var(--axis); background: var(--surface); color: var(--ink); }
-button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-solid); }
 button:disabled { opacity: .5; cursor: default; }
-.drop { margin-top: 20px; border: 2px dashed var(--axis); border-radius: 14px; background: var(--surface);
-  padding: 44px 20px; text-align: center; transition: background .15s, border-color .15s; }
 .drop.over { border-color: var(--accent); background: var(--accent-bg); }
-.drop .big { font-size: 18px; font-weight: 600; margin-bottom: 6px; }
-.drop .btns { margin-top: 16px; display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
-.status { margin-top: 14px; min-height: 22px; font-size: 13px; }
+.status { margin-top: var(--space-3); font-size: var(--text-sm); }
 .status.err { color: var(--crit); }
-.status .bar { height: 4px; border-radius: 2px; background: var(--grid); margin: 6px auto 0; max-width: 320px; overflow: hidden; }
+.status .bar { height: 5px; border-radius: var(--radius-pill); background: var(--grid); margin: var(--space-2) 0 0; max-width: 420px; overflow: hidden; }
 .status .bar i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .2s; }
-.status .cancel { margin-left: 8px; font-size: 12px; padding: 2px 10px; }
-.chip-old { --c: var(--muted); }
-.status .note { color: var(--muted); }
-#listStatus { margin: 0 0 10px; }
+.status .cancel { margin-left: var(--space-2); font-size: var(--text-xs); padding: 0 10px; min-height: var(--btn-h-sm); }
+.status .note { color: var(--muted); font-size: var(--text-xs); margin-top: var(--space-1); }
+#listStatus { margin: 0 0 var(--space-3); }
 #listStatus:empty { display: none; }
 .spin { display: inline-block; width: 14px; height: 14px; border: 2px solid var(--grid);
   border-top-color: var(--accent); border-radius: 50%; animation: s 0.8s linear infinite; vertical-align: -2px; margin-right: 6px; }
 @keyframes s { to { transform: rotate(360deg); } }
-section { margin-top: 28px; }
-h2 { font-size: 16px; margin: 0 0 10px; }
-.list { display: grid; gap: 10px; }
-.card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px;
-  display: grid; grid-template-columns: 1fr auto; gap: 6px 16px; align-items: start; }
-.card a.title { color: var(--ink); font-weight: 600; text-decoration: none; font-size: 15px; }
-.card a.title:hover { color: var(--accent); }
-.meta { color: var(--muted); font-size: 12px; }
-.mono { font-family: Consolas, "D2Coding", ui-monospace, monospace; }
-.chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
-.chip { font-size: 12px; padding: 1px 8px; border-radius: 10px; border: 1px solid var(--border); white-space: nowrap; }
-.chip::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; background: var(--c); }
-.top { font-size: 12px; color: var(--ink-2); margin: 4px 0 0; padding-left: 16px; }
-.actions { display: flex; gap: 6px; }
-.actions a, .actions button { font-size: 12px; padding: 5px 9px; }
-.actions a { border: 1px solid var(--axis); border-radius: 8px; color: var(--ink); text-decoration: none; }
-.empty { color: var(--muted); }
-footer { margin-top: 36px; color: var(--muted); font-size: 12px; }
-@media (max-width: 560px) { .card { grid-template-columns: 1fr; } }
+.mono { font-family: var(--font-mono); }
+.empty { color: var(--muted); font-size: var(--text-sm); }
 __UI_CSS__
 </style>
 <script>try { const t=localStorage.getItem('serverlog-theme'); if(t==='light'||t==='dark')document.documentElement.dataset.theme=t; } catch(e) {}</script>
@@ -483,7 +457,7 @@ __UI_CSS__
   <a class="app-brand" href="#upload">__BRAND__<span>ServerLog</span></a>
   <div class="sidebar-caption">SERVER DIAGNOSTICS</div>
   <div class="side-label">워크스페이스</div>
-  <nav class="side-links"><a class="active" href="#upload"><b>01</b> 새 분석</a><a href="#history"><b>02</b> 분석 기록</a></nav>
+  <nav class="side-links"><a class="active" aria-current="location" href="#upload"><b>01</b> 새 분석</a><a href="#history"><b>02</b> 분석 기록</a></nav>
   <div class="side-label">지원 자료</div>
   <div class="side-note">Lenovo IMM2 · XCC<br>Linux OS 로그 · sosreport<br><br>BMC와 OS 기록을 함께 확인</div>
   <div class="side-bottom"><span class="local-dot"></span><span id="modeLabel">로컬 분석</span><br>로그는 실행 중인 PC에서 분석합니다.</div>
@@ -497,22 +471,28 @@ __UI_CSS__
       <button type="button" id="quit">종료</button>
     </div>
   </div>
-  <header class="page-heading" id="upload"><div class="eyebrow">BMC + OS LOG ANALYSIS</div>
+  <header class="page-heading web-heading" id="upload"><div class="eyebrow">BMC + OS LOG ANALYSIS</div>
     <h1>서버 로그 분석기</h1>
-    <div class="sub">BMC와 OS 기록을 연결해, 장애 발생 전후의 흐름을 확인하세요.</div>
+    <div class="sub">BMC와 OS 기록을 연결해 장애 발생 전후의 흐름을 확인하세요.</div>
   </header>
   <div class="upload-grid">
   <div class="drop" id="drop">
-    <div class="upload-icon" aria-hidden="true"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5"/></svg></div>
-    <div class="big">분석할 로그를 여기에 놓으세요</div>
-    <div class="sub">BMC 덤프와 OS 로그를 함께 선택하면 같은 서버의 자료를 연결합니다.<br>폴더 또는 압축 파일을 선택할 수 있습니다.</div>
-    <div class="btns">
-      <button type="button" class="primary" id="pickDir">폴더 선택</button>
-      <button type="button" id="pickFile">파일 선택</button>
+    <div class="drop-row">
+      <div class="drop-main">
+        <div class="upload-icon" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5"/></svg></div>
+        <div class="drop-copy">
+          <div class="big">분석할 로그를 여기에 놓으세요</div>
+          <div class="sub">BMC 덤프와 OS 로그(폴더·압축 파일)를 함께 올리면 같은 서버 자료를 연결합니다.</div>
+          <div class="format-tags" aria-label="지원 자료"><span>IMM2 / XCC</span><span>SOSREPORT</span><span>SYSLOG / DMESG</span></div>
+        </div>
+      </div>
+      <div class="btns">
+        <button type="button" class="primary" id="pickDir">폴더 선택</button>
+        <button type="button" id="pickFile">파일 선택</button>
+      </div>
     </div>
     <input type="file" id="dirInput" webkitdirectory multiple hidden>
     <input type="file" id="fileInput" multiple hidden>
-    <div class="format-tags" aria-label="지원 자료"><span>IMM2 / XCC</span><span>SOSREPORT</span><span>SYSLOG / DMESG</span></div>
     <div class="status" id="status" role="status" aria-live="polite"></div>
   </div>
   <aside class="workflow-card" aria-label="분석 순서"><h2>분석은 이렇게 진행됩니다</h2>
@@ -582,6 +562,8 @@ async function loadList() {
   }
 }
 function renderList() {
+  const mainEl = document.querySelector('.app-main');
+  if (mainEl) mainEl.classList.toggle('has-history', reportItems.length > 0);
   const q = $('historySearch').value.trim().toLowerCase();
   const filter = $('historyFilter').value;
   const items = reportItems.filter(i => [i.host,i.serial,i.name,i.model].join(' ').toLowerCase().includes(q) &&
@@ -593,16 +575,25 @@ function renderList() {
     : '<div class="empty-state"><strong>첫 번째 분석을 시작해 보세요.</strong>로그를 선택하면 분석 결과가 여기에 보관됩니다.</div>'; return; }
   list.innerHTML = items.map(i => {
     const f = i.findings || {};
-    const chip = (n, label, c) => `<span class="chip ${n ? label === '심각' ? 'chip-critical' : '' : 'chip-zero'}" style="--c:${c}">${label} ${n}</span>`;
-    return `<div class="card">
-      <div>
-        <a class="title" href="/reports/${encodeURIComponent(i.id)}.html">${escH(i.host || i.serial || i.name)}</a>
-        <span class="meta">${escH([i.vendor, i.model].filter(Boolean).join(' '))} · S/N ${escH(i.serial || '-')}</span>
-        <div class="meta mono">${escH(i.name)}</div>
-        <div class="chips">${chip(f.critical || 0, '심각', 'var(--crit)')}${chip(f.warning || 0, '주의', 'var(--warn)')}${chip(f.info || 0, '참고', 'var(--info)')}
-          ${i.version !== CFG.version ? `<span class="chip chip-old" title="현재 분석기(v${escH(CFG.version)})와 다른 버전으로 만든 리포트입니다. 같은 로그를 다시 올리면 최신 규칙으로 분석합니다.">v${escH(i.version || '0.5 이전')}</span>` : ''}
-          <span class="meta">이벤트 ${i.events}건 · 수집 ${escH(i.dump_time || '-')} UTC · 분석 ${escH(i.created)}</span></div>
+    const crit = f.critical || 0, warn = f.warning || 0, info = f.info || 0;
+    const cardCls = crit ? 'card-crit' : (warn ? 'card-warn' : '');
+    const chip = (n, label, c, cls) => `<span class="chip ${n ? cls : 'chip-zero'}" style="--c:${c}">${label} ${n}</span>`;
+    const hw = [i.vendor, i.model].filter(Boolean).join(' ');
+    return `<div class="card ${cardCls}">
+      <div class="card-body">
+        <div class="card-head">
+          <a class="title" href="/reports/${encodeURIComponent(i.id)}.html">${escH(i.host || i.serial || i.name)}</a>
+          <span class="hw-meta">${escH(hw || '장비 정보 없음')} · S/N ${escH(i.serial || '-')}</span>
+        </div>
+        <div class="chips">${chip(crit, '심각', 'var(--crit)', 'chip-critical')}${chip(warn, '주의', 'var(--warn)', 'chip-warning')}${chip(info, '참고', 'var(--info)', '')}
+          ${i.version !== CFG.version ? `<span class="chip chip-old" title="현재 분석기(v${escH(CFG.version)})와 다른 버전으로 만든 리포트입니다. 같은 로그를 다시 올리면 최신 규칙으로 분석합니다.">v${escH(i.version || '0.5 이전')}</span>` : ''}</div>
         ${(i.top || []).length ? '<ul class="top">' + i.top.slice(0,2).map(t => `<li>${escH(t)}</li>`).join('') + '</ul>' : ''}
+        <div class="card-foot">
+          <span class="mono">${escH(i.name)}</span>
+          <span>· 이벤트 ${i.events}건</span>
+          <span>· 수집 ${escH(i.dump_time || '-')} UTC</span>
+          <span>· 분석 ${escH(i.created)}</span>
+        </div>
       </div>
       <div class="actions">
         <a href="/reports/${encodeURIComponent(i.id)}.html">열기</a>
@@ -818,6 +809,34 @@ $('pickDir').onclick = () => $('dirInput').click();
 $('pickFile').onclick = () => $('fileInput').click();
 $('dirInput').onchange = e => { processAll([...e.target.files].map(f => ({path: f.webkitRelativePath, file: f}))); e.target.value = ''; };
 $('fileInput').onchange = e => { processAll([...e.target.files].map(f => ({path: f.name, file: f}))); e.target.value = ''; };
+
+// 스크롤 위치에 따라 사이드바 현재 메뉴 표시 (aria-current)
+(function () {
+  const links = [...document.querySelectorAll('.side-links a[href^="#"]')];
+  const secs = links.map(a => document.getElementById(a.getAttribute('href').slice(1))).filter(Boolean);
+  function setActive(id) {
+    links.forEach(a => {
+      const on = a.getAttribute('href') === '#' + id;
+      a.classList.toggle('active', on);
+      if (on) a.setAttribute('aria-current', 'location');
+      else a.removeAttribute('aria-current');
+    });
+  }
+  function updateSpy() {
+    if (!secs.length) return;
+    const atBottom = window.scrollY > 0 && window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4;
+    if (atBottom) { setActive(secs[secs.length - 1].id); return; }
+    let chosen = secs[0].id;
+    for (const s of secs) if (s.getBoundingClientRect().top <= 120) chosen = s.id;
+    setActive(chosen);
+  }
+  links.forEach(a => a.addEventListener('click', () => setActive(a.getAttribute('href').slice(1))));
+  let tick = false;
+  addEventListener('scroll', () => {
+    if (!tick) { tick = true; requestAnimationFrame(() => { tick = false; updateSpy(); }); }
+  }, {passive: true});
+  updateSpy();
+})();
 
 loadList();
 </script>
