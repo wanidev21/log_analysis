@@ -398,8 +398,6 @@ def build_findings(ctx, vendor_kb):
     from . import flow
     findings = []
     groups = ctx["groups"]
-    stopped_fans = flow.fans_stopped_by_power_off(ctx["events"])
-    fan_total = Counter((e["sev"], e["id"], e["msg"]) for e in ctx["events"] if id(e) in stopped_fans)
 
     def add(level, title, detail, msg_for_hint=None, evidence=None, last=None):
         why, action = knowledge.lookup(msg_for_hint, vendor_kb) if msg_for_hint else (None, None)
@@ -423,11 +421,6 @@ def build_findings(ctx, vendor_kb):
         idline = "이벤트 ID: %s" % (g["id"] or "-")
         if g["sev"] == "E":
             detail = "Error 이벤트 %d건 (%s)" % (g["count"], span)
-            if fan_total[(g["sev"], g["id"], g["msg"])] == g["count"]:
-                add("info", g["msg"], detail, evidence=[
-                    idline, "서버 전원이 꺼진 상태에서 난 경고입니다 → 팬이 멈춘 결과이며 고장 근거로 보지 않습니다. "
-                    "전원을 켠 뒤에도 남아 있으면 점검하세요."], last=g["last"])
-                continue
             old = flow.is_old(g["last"], ref)
             add("warning" if old else "critical", g["msg"], detail, g["msg"],
                 [idline] + age_note(g["last"]) + (["오래된 오류라 등급을 한 단계 낮췄습니다."] if old else []),
@@ -494,16 +487,26 @@ def build_findings(ctx, vendor_kb):
                 evidence=["벤더 지원 사이트에서 최신 펌웨어를 확인하세요."])
 
     # 센서 (임계치 센서만. discrete 센서는 상태가 비트마스크라 판단하지 않음)
-    host_off = bool(re.search(r"\boff\b", ctx["system"].get("power") or "", re.I))
+    # 같은 시점에 돌고 있는 팬이 있으면, 멈춘 팬은 '전원이 꺼져서'가 아니라 그 팬만의 이상이다
+    fans = [(s["name"], to_float(s["reading"])) for s in ctx["sensors"]
+            if not s.get("discrete") and re.search(r"\bFan\b", s["name"], re.I) and s["unit"].upper() == "RPM"]
+    spinning = [(n, v) for n, v in fans if v]
     for s in ctx["sensors"]:
         if s.get("discrete"):
             continue
         st = s["status"].lower()
-        if host_off and re.search(r"\bFan\b.*\bTach\b", s["name"], re.I):
-            continue  # 전원이 꺼진 서버의 팬 속도는 판단하지 않는다
         if st not in ("ok", "na", ""):
+            ev = []
+            if (s["name"], 0.0) in fans and spinning:
+                ev.append("같은 시점에 %s 는 %s RPM 으로 돌고 있습니다 → 전원이 꺼져서 멈춘 것이 아니라 이 팬 쪽의 "
+                          "이상입니다." % (", ".join(n for n, v in spinning),
+                                          ", ".join(sorted({"%.0f" % v for n, v in spinning}))))
+                stopped = [n for n, v in fans if v == 0]
+                if len(stopped) >= 2:
+                    ev.append("멈춘 팬 %d개(%s): 팬 자체와 함께 팬 전원·커넥터·팬 보드처럼 공통으로 걸린 부품도 "
+                              "점검하세요." % (len(stopped), ", ".join(stopped)))
             add("critical" if st in ("cr", "nr") else "warning", "센서 이상: %s" % s["name"],
-                "현재값 %s %s, 상태 %s" % (s["reading"], s["unit"], s["status"]))
+                "현재값 %s %s, 상태 %s" % (s["reading"], s["unit"], s["status"]), evidence=ev)
             continue
         val = to_float(s["reading"])
         if val is None:

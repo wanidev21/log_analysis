@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""전원이 켜진 채 멈춘 장애, 전원 꺼짐 뒤의 팬 경고, 지난 문제의 등급 (자료는 모두 가상)."""
+"""전원이 켜진 채 멈춘 장애, 꺼진 직후의 팬 이상, 지난 문제의 등급 (자료는 모두 가상)."""
 import unittest
 from datetime import datetime, timedelta, timezone
 
@@ -63,19 +63,45 @@ class HangTests(unittest.TestCase):
         self.assertIn("OS 상태를 확인", flow.analyze_flow([ev(0, MEM, "E")])["patterns"][0]["interp"])
 
 
+FANS = ["Numeric sensor Fan %d Tach going low (lower critical) has asserted." % n for n in (3, 4, 5, 6)]
+SHUTDOWN = "Attempting to Shut Down server SN# DEMO by user admin."
+
+
 class FanTests(unittest.TestCase):
-    def test_fan_after_power_off_is_info(self):
-        sensor = {"name": "Fan 3 Tach", "reading": "0", "unit": "RPM", "status": "cr"}
-        c = ctx([ev(0, OFF), ev(16, FAN, "E")], power="Power Off", sensors=[sensor])
-        self.assertEqual(level(c, "Fan 3 Tach"), ["info"])
+    """실제 사례: 명령 없이 꺼진 뒤 16~26초에 팬 3~6 경고. 정상 종료 때는 팬 경고가 없었다."""
+
+    def events(self):
+        normal = [ev(-86400 * k, SHUTDOWN) for k in (30, 20, 10)]
+        normal += [ev(-86400 * k + 5, OFF) for k in (30, 20, 10)] + [ev(-86400 * k + 60, ON) for k in (30, 20, 10)]
+        return normal + [ev(0, OFF)] + [ev(16 + i * 3, m, "E") for i, m in enumerate(FANS)]
+
+    def test_fans_right_after_unexplained_power_off_are_fault(self):
+        inc = flow.analyze_flow(self.events())["incidents"][-1]
+        self.assertEqual((inc["kind"], inc["confidence"], inc["cause_cat"]), ("fault", "중간", "fan"))
+        self.assertIn("팬 이상", inc["headline"])
+        self.assertTrue(any("다른 전원 꺼짐 3회" in n for n in inc["notes"]))
+        self.assertTrue(any("팬 4개" in n for n in inc["notes"]))
+
+    def test_fan_alerts_stay_critical_and_link_to_incident(self):
+        sensors = [{"name": "Fan %d Tach" % n, "reading": "15975.000" if n < 3 else "0.000", "unit": "RPM",
+                    "status": "ok" if n < 3 else "cr"} for n in range(1, 7)]
+        c = ctx(self.events(), power="Power Off", sensors=sensors)
+        self.assertEqual(level(c, FANS[0]), ["critical"])
+        self.assertEqual(level(c, "센서 이상: Fan 3 Tach"), ["critical"])
+        self.assertIn("critical", level(c, "흐름: 전원 꺼짐 + 팬 이상"))
+        f = next(f for f in c["findings"] if f["title"] == "센서 이상: Fan 3 Tach")
+        self.assertTrue(any("Fan 1 Tach" in x and "15975" in x for x in f["evidence"]))
+        f = next(f for f in c["findings"] if f["title"] == FANS[0])
+        self.assertTrue(any("직후" in x for x in f["evidence"]))
         self.assertEqual(c["flow"]["patterns"], [])
 
-    def test_real_fan_faults_stay_critical(self):
-        for events in ([ev(0, FAN, "E"), ev(60, OFF)],                    # 꺼지기 전
-                       [ev(0, OFF), ev(5, ON), ev(60, FAN, "E")],         # 다시 켜진 뒤
-                       [ev(0, ON), ev(0, OFF), ev(60, FAN, "E")],         # 같은 초: 켜짐으로 본다
-                       [ev(0, OFF), ev(9, FAN, "E"), ev(20, ON), ev(60, FAN, "E")]):  # 섞여 있음
-            self.assertIn("critical", level(ctx(events), "Numeric sensor Fan 3"))
+    def test_not_companion(self):
+        late = flow.analyze_flow([ev(0, OFF), ev(120, FANS[0], "E")])["incidents"][0]
+        self.assertEqual(late["kind"], "unexplained")
+        planned = flow.analyze_flow([ev(-5, SHUTDOWN), ev(0, OFF), ev(16, FANS[0], "E")])["incidents"][0]
+        self.assertEqual(planned["kind"], "planned")
+        before = flow.analyze_flow([ev(-30, FANS[0], "E"), ev(0, OFF)])["incidents"][0]
+        self.assertEqual((before["kind"], before["confidence"]), ("fault", "높음"))
 
     def test_fan_sensor_on_running_server(self):
         sensor = {"name": "Fan 3 Tach", "reading": "0", "unit": "RPM", "status": "cr"}

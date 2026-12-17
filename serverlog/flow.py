@@ -95,26 +95,10 @@ R_PSU_BACK = re.compile(r"Power Supply (\d+) has returned to a Normal Input", re
 R_MEM_UE = re.compile(r"uncorrectable (memory )?error .*(memory|DIMM)", re.I)
 R_BUS_UE = re.compile(r"An Uncorrectable Error has occurred on (CPUs|PCIs|DIMMs)\b", re.I)
 R_BUS_OK = re.compile(r"Bus (CPUs|PCIs|DIMMs) has recovered", re.I)
-R_HOST_OFF = re.compile(r"Host Power has been turned off|(server|system) was powered off", re.I)
-R_FAN_LOW = re.compile(r"\bFan\b.*\bTach\b.*going low.*\basserted", re.I)
-
-
-def fans_stopped_by_power_off(events):
-    """서버 전원이 꺼진 상태에서 난 팬 저속 경고들의 id() 집합. 꺼진 팬이 멈춘 것이라 고장 근거가 아니다."""
-    def order(e):
-        # 같은 초에 꺼짐·켜짐이 같이 있으면 켜진 것으로 본다 (실제 팬 고장을 놓치지 않는 쪽)
-        m = e["msg"]
-        return e["ts"], 0 if R_HOST_OFF.search(m) else 1 if R_EXPLICIT_ON.search(m) else 2
-
-    off, out = False, set()
-    for e in sorted((e for e in events if e.get("kind") != "os"), key=order):
-        if R_HOST_OFF.search(e["msg"]):
-            off = True
-        elif R_EXPLICIT_ON.search(e["msg"]):
-            off = False
-        elif off and R_FAN_LOW.search(e["msg"]):
-            out.add(id(e))
-    return out
+# 원인 기록 없이 꺼진 직후 이 시간 안에 난 하드웨어 오류는 함께 일어난 이상으로 본다.
+# BMC 가 이상을 감지·기록하기까지 시간이 걸려 꺼짐보다 늦게 남는 경우가 있다 (실제 사례: 팬 4개가 16~26초 뒤 기록).
+COMPANION_GAP = timedelta(seconds=60)
+COMPANION_CATS = ("fan", "thermal", "power")
 
 
 def cause_cat(msg):
@@ -217,6 +201,11 @@ def subject(msg):
     w = re.match(r"^WARNING: CPU: \d+ PID: \d+ at (\S+)", msg)
     if w:
         return "커널 WARNING (%s)" % w.group(1)
+    n = re.match(r"^Numeric sensor (.+?) going (low|high) \((lower|upper) (non-critical|critical|non-recoverable)\)",
+                 msg, re.I)
+    if n:  # 'Numeric sensor Fan 3 Tach going low (lower critical) has asserted.' → 'Fan 3 Tach 하한 위험'
+        level = {"non-critical": "경고", "critical": "위험", "non-recoverable": "복구 불가"}[n.group(4).lower()]
+        return "%s %s %s" % (n.group(1), "하한" if n.group(3).lower() == "lower" else "상한", level)
     m = re.match(r"^(?:Sensor\s+)?(.+?)\s+(?:has|is|was|have)\b", msg)
     # 'The node is not able to ...' 처럼 주어만으로는 뜻이 안 통하면 문장을 줄여 쓴다
     state = re.search(r"transitioned|asserted|lost input|Degraded|returned to|Configuration Mismatch", msg)
@@ -240,8 +229,7 @@ def analyze_flow(events, collected=None):
         return {"incidents": [], "patterns": [], "notes": [], "summary": {}}
     ev = ev + _synthetic_os_outcomes(ev) + _synthetic_hangs(ev)
     ev.sort(key=lambda e: e["ts"])
-    stopped_fans = fans_stopped_by_power_off(ev)
-    tagged = [(e, None if id(e) in stopped_fans else classify(e)) for e in ev]
+    tagged = [(e, classify(e)) for e in ev]
     times = [e["ts"] for e in ev]
 
     def between(lo, hi, roles=None, lo_incl=True):
@@ -272,6 +260,7 @@ def analyze_flow(events, collected=None):
         # 재시작 직후 문제는 사건에 붙였으므로 그 구간까지 이상 구간 분석에서 뺀다
         covered.append((anc[0][0]["ts"] - LOOKBACK, max(anc[-1][0]["ts"], incidents[-1].get("post_until") or anc[-1][0]["ts"])))
 
+    _compare_companions(incidents)
     patterns = _patterns(tagged, covered, between, incidents)
 
     notes = []
@@ -364,6 +353,22 @@ def _synthetic_hangs(ev):
     return out
 
 
+def _compare_companions(incidents):
+    """꺼진 직후 하드웨어 오류가 난 사건을, 같은 서버의 다른 전원 꺼짐과 비교한 근거를 덧붙인다."""
+    offs = [i for i in incidents if i.get("powered_off")]
+    for i in incidents:
+        if not i.get("companion_msgs"):
+            continue
+        quiet = [j for j in offs if j is not i and not j.get("companion_msgs")]
+        same = [j for j in offs if j is not i and j.get("companion_msgs") and j["cause_cat"] == i["cause_cat"]]
+        if quiet:
+            i["notes"].insert(0, "이 서버의 다른 전원 꺼짐 %d회에서는 이런 오류가 없었습니다 → 정상 종료 때 따라 나오는 "
+                                 "기록이 아닙니다." % len(quiet))
+        if same:
+            i["notes"].insert(1 if quiet else 0, "같은 양상(꺼진 직후 하드웨어 오류)이 %s 에도 있었습니다 → 반복 증상입니다."
+                              % ", ".join(fmt_ts(j["start"])[:16] for j in same))
+
+
 def _build_incident(anc, between, ev, nxt_start, explicit_on):
     start, end = anc[0][0]["ts"], anc[-1][0]["ts"]
     before = between(start - LOOKBACK, start, lo_incl=True)
@@ -418,6 +423,12 @@ def _build_incident(anc, between, ev, nxt_start, explicit_on):
         best = max(causes, key=lambda ec: (strength(ec[0]), ec[0]["sev"] == "E", -ec[0]["ts"].timestamp()))
     best_s = strength(best[0]) if best else 0
     real_actions = [(e, c) for e, c in actions if c[1] != "login"]
+    # 원인 기록 없이 꺼진 직후의 팬·과열·전원 오류 (꺼짐과 같은 장애로 본다)
+    companions = []
+    if offs and not best and not real_actions:
+        companions = [(e, c) for e, c in after_all
+                      if c[0] == CAUSE and e["sev"] == "E" and c[1] in COMPANION_CATS
+                      and e["ts"] - off_ts <= COMPANION_GAP and (boot is None or e["ts"] < boot["ts"])]
 
     os_downs = [e for e, c in anc if c[1] in ("os_down", "os_reboot")]
     abrupt = any(e.get("graceful") is False for e in os_downs)
@@ -426,6 +437,8 @@ def _build_incident(anc, between, ev, nxt_start, explicit_on):
     if best and (best_s >= 2 or not real_actions):
         kind = "fault"
         conf = {3: "높음", 2: "중간", 1: "낮음"}[best_s]
+    elif companions:
+        kind, conf = "fault", "중간"
     elif real_actions:
         # 작업 흔적은 있지만 OS 정상 종료 기록이 없으면 강제 재부팅이라 확신을 낮춘다
         kind, conf = "planned", "중간" if abrupt else "높음"
@@ -441,7 +454,26 @@ def _build_incident(anc, between, ev, nxt_start, explicit_on):
         out_label += " 외 %d건" % (len(anc) - 1)
 
     notes = []
-    if kind == "fault":
+    if kind == "fault" and companions:
+        ce, cc = companions[0]
+        cat = CAT_LABEL[cc[1]]
+        subjects = []
+        for e, c in companions:
+            s = subject(e["msg"])
+            if s not in subjects:
+                subjects.append(s)
+        headline = "%s + %s 이상: %s%s" % (out_label, cat, subjects[0],
+                                         " 외 %d건" % (len(subjects) - 1) if len(subjects) > 1 else "")
+        gaps = [fmt_dur((e["ts"] - off_ts).total_seconds()) for e in (ce, companions[-1][0])]
+        verdict = ("직전 원인 기록과 사용자 조작 없이 전원이 꺼졌고, 꺼진 뒤 %s %s 오류 %d건이 기록됐습니다 (%s). "
+                   "BMC가 이상을 감지해 기록하기까지 시간이 걸릴 수 있으므로, %s 이상과 함께 일어난 장애로 추정됩니다."
+                   % ("%s 뒤에" % gaps[0] if gaps[0] == gaps[1] else "%s~%s 사이에" % tuple(gaps), cat, len(companions),
+                      ", ".join(subjects[:6]), cat))
+        fan_ids = {i for e, c in companions if c[1] == "fan" for i in _component_ids(e["msg"])}
+        if len(fan_ids) >= 2:
+            notes.append("팬 %d개가 한꺼번에 이상을 보였습니다 → 팬 자체와 함께 팬 전원·커넥터·팬 보드처럼 공통으로 걸린 "
+                         "부품도 점검하세요. 수집 시점 팬 센서 값(센서 표)도 확인하세요." % len(fan_ids))
+    elif kind == "fault":
         be, bc = best
         dt = (start - be["ts"]).total_seconds()
         headline = "%s ← %s: %s" % (out_label, CAT_LABEL[bc[1]], subject(be["msg"]))
@@ -581,9 +613,11 @@ def _build_incident(anc, between, ev, nxt_start, explicit_on):
     chain = _chain(before + during + after + post, start)
     return {
         "start": start, "end": end, "kind": kind, "confidence": conf, "forced": abrupt and not wtmp_only,
-        "post_until": ((os_boot or boot)["ts"] + POST_BOOT) if (os_boot or boot) else None,
+        "post_until": ((os_boot or boot)["ts"] + POST_BOOT) if (os_boot or boot)
+        else (companions[-1][0]["ts"] if companions else None),
         "headline": headline, "verdict": verdict, "notes": notes, "chain": chain,
-        "cause_cat": best[1][1] if best else None, "downtime": downtime, "ac_loss": ac_loss,
+        "cause_cat": best[1][1] if best else (companions[0][1][1] if companions else None),
+        "companion_msgs": {e["msg"] for e, c in companions}, "powered_off": bool(offs) and not hang, "downtime": downtime, "ac_loss": ac_loss,
         "cause_msg": best[0]["msg"] if best else None,
         "cause_gap": (start - best[0]["ts"]).total_seconds() if best else None,
         "out_label": out_label, "mid_msgs": {e["msg"] for e in mid},
@@ -789,6 +823,9 @@ def link_findings(findings, flow):
             if i.get("cause_msg") == msg:
                 f["evidence"].append("흐름 분석: 이 이벤트 %s 뒤 %s (사건 흐름 분석 참고)"
                                      % (fmt_dur(i["cause_gap"]), i["headline"]))
+            elif msg in i.get("companion_msgs", ()):
+                f["evidence"].append("흐름 분석: %s 직후(전원이 꺼진 뒤 1분 안)에 기록됐습니다 → %s"
+                                     % (when, i["headline"]))
             elif msg in i.get("mid_msgs", ()):
                 f["evidence"].append("흐름 분석: %s 도중에 기록됐습니다%s."
                                      % (when, " (작업 기간)" if i.get("work_period") else ""))
