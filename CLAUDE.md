@@ -11,11 +11,11 @@ Lenovo 서버(IMM2·XCC)의 BMC 서비스 덤프와 OS 로그를 한 시간축�
 ```
 python serverlog.py <폴더 또는 압축 파일> [-o 결과.html] [--open] [--os-tz +09:00]
 python serverlog.py --formats              # 지원 형식 목록
-python serverlog_web.py                    # 웹 화면, 127.0.0.1:8765, 브라우저 자동 실행
+python serverlog_web.py                    # 웹 화면, 127.0.0.1:8765(사용 중이면 8766~8774), 브라우저 자동 실행
 python serverlog_web.py --host 0.0.0.0 --no-browser   # 팀 공유
 ```
 - Windows에서는 `서버 로그 분석기.bat`을 더블클릭한다. Linux·macOS PC에서는 `launch_log_analyzer.sh`를 쓴다. 둘 다 `launch_log_analyzer.py`를 거쳐 웹 화면을 연다(실패하면 `launcher-error.log`).
-- Windows는 Hyper-V·WSL 예약 포트 범위(`netsh interface ipv4 show excludedportrange protocol=tcp`)에 든 포트에 바인드하지 못한다. 기본 8765는 보통 범위 밖이다.
+- Windows는 Hyper-V·WSL 예약 포트 범위(`netsh interface ipv4 show excludedportrange protocol=tcp`)에 든 포트에 바인드하지 못한다. 기본 8765는 보통 범위 밖이다. `--port`를 주지 않으면 8765~8774 중 이미 떠 있는 분석기를 재사용하고, 없으면 빈 포트를 쓴다(같은 PC의 다른 앱이 8765를 쓰는 경우가 있음). 시작하지 못하면 `StartError`를 내고 실행기가 오류 창을 띄운다.
 - 웹 화면은 리포트를 `reports/`에 저장하고 목록을 `reports/index.json`에 남긴다. 실행 기록은 `serverlog_web.log`에 쌓인다. 30분 동안 쓰지 않으면 저절로 종료되고, 업로드 한도는 1GB이다.
 - CLI 종료 코드: 지원하지 않는 덤프이거나 압축이 손상됐으면 2를 돌려준다.
 

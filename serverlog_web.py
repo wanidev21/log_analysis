@@ -34,6 +34,7 @@ from serverlog.ui import CSS as UI_CSS, BRAND  # noqa: E402
 
 APP_ID = "serverlog_web"
 DEFAULT_PORT = 8765
+PORT_TRIES = 10  # 기본 포트를 다른 프로그램이 쓰면 이 개수만큼 다음 번호를 시도한다
 MAX_UPLOAD = 1024 * 1024 * 1024  # 1GB
 IDLE_EXIT_SEC = 30 * 60
 
@@ -381,26 +382,55 @@ def port_error(host, port):
             return "포트 %d 가 다른 프로그램에서 사용 중입니다. --port 로 바꾸세요." % port
 
 
+class StartError(RuntimeError):
+    """웹 화면을 시작하지 못한 이유. 실행기가 사용자에게 그대로 보여 준다."""
+
+
+def choose_port(host, port, explicit):
+    """(포트, 이미 실행 중인지, 오류) 를 돌려준다.
+
+    포트를 직접 지정하지 않았으면 기본 포트부터 차례로 보면서, 이미 떠 있는 분석기가 있으면 그것을 쓰고
+    없으면 처음 비어 있는 포트를 쓴다. 다른 앱(예: 같은 포트를 쓰는 개발 도구)과 겹쳐도 실행되게 하려는 것이다.
+    """
+    candidates = [port] if explicit else list(range(port, port + PORT_TRIES))
+    for p in candidates:
+        if already_running(p):
+            return p, True, None
+    first_err = None
+    for p in candidates:
+        err = port_error(host, p)
+        if err is None:
+            if p != port:
+                log("포트 %d 를 다른 프로그램이 쓰고 있어 %d 로 시작합니다." % (port, p))
+            return p, False, None
+        first_err = first_err or err
+    if not explicit:
+        first_err = "포트 %d~%d 를 모두 쓸 수 없습니다. %s" % (candidates[0], candidates[-1], first_err)
+    return None, False, first_err
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="%s - 웹 화면" % APP_NAME)
     ap.add_argument("--host", default="127.0.0.1",
                     help="접속을 받을 주소. 팀 공유 시 0.0.0.0 (기본: 127.0.0.1, 내 PC 전용)")
-    ap.add_argument("--port", type=int, default=DEFAULT_PORT)
+    ap.add_argument("--port", type=int, default=None,
+                    help="포트 (기본: %d, 사용 중이면 다음 번호를 찾음)" % DEFAULT_PORT)
     ap.add_argument("--no-browser", action="store_true", help="브라우저를 자동으로 열지 않음")
     ap.add_argument("--no-idle-exit", action="store_true", help="30분 미사용 시 자동 종료하지 않음")
     args = ap.parse_args(argv)
 
     local = args.host in ("127.0.0.1", "localhost", "::1")
-    url = "http://127.0.0.1:%d/" % args.port
+    port, running, err = choose_port(args.host, args.port or DEFAULT_PORT, args.port is not None)
+    if err:
+        log(err)
+        raise StartError(err)
+    args.port = port
+    url = "http://127.0.0.1:%d/" % port
 
-    if already_running(args.port):
+    if running:
         if not args.no_browser:
             webbrowser.open(url)
         return 0
-    err = port_error(args.host, args.port)
-    if err:
-        log(err)
-        return 1
 
     os.makedirs(REPORT_DIR, exist_ok=True)
     Handler.local_only = local
@@ -848,4 +878,7 @@ INDEX_HTML = INDEX_HTML.replace('__UI_CSS__', UI_CSS).replace('__BRAND__', BRAND
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except StartError as e:
+        sys.exit("시작할 수 없습니다: %s" % e)
