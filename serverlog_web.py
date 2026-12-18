@@ -223,6 +223,10 @@ def analyze_archive(filename, data):
 
 # ---------------------------------------------------------------- HTTP
 
+class UploadAborted(Exception):
+    """업로드 본문이 Content-Length 만큼 오기 전에 연결이 끊김"""
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "ServerLog/" + __version__
     local_only = True
@@ -262,7 +266,11 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("요청 길이(Content-Length)가 올바르지 않습니다.")
         if n > MAX_UPLOAD:
             raise ValueError("업로드가 너무 큽니다 (최대 1GB).")
-        return self.rfile.read(n)
+        data = self.rfile.read(n)
+        if len(data) < n:
+            # 화면에서 취소했거나 연결이 끊겨 일부만 왔다. 잘린 자료를 분석하지 않는다.
+            raise UploadAborted("%d / %d 바이트" % (len(data), n))
+        return data
 
     def do_GET(self):
         global last_activity
@@ -299,6 +307,11 @@ class Handler(BaseHTTPRequestHandler):
         # 본문을 먼저 받아야 거부 응답을 보내도 클라이언트 연결이 끊기지 않는다
         try:
             body = self._body()
+        except UploadAborted as e:
+            # 받을 상대가 없으므로 응답을 보내지 않고 연결을 닫는다
+            self.close_connection = True
+            log("업로드 중단 (%s): %s" % (urlparse(self.path).path, e))
+            return None
         except ValueError as e:
             self.close_connection = True
             return self._send(413, {"error": str(e)})
@@ -831,8 +844,11 @@ addEventListener('drop', e => e.preventDefault());
 drop.addEventListener('drop', async e => {
   if (busy) { alert('분석이 진행 중입니다. 끝난 뒤에 다시 놓으세요.'); return; }
   const items = [...e.dataTransfer.items].map(i => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
+  // 메일 첨부·압축 프로그램 등에서 끌어온 파일은 항목 정보 없이 File 만 오기도 한다.
+  // 이벤트가 끝나면 dataTransfer 를 읽을 수 없으므로 await 전에 받아 둔다.
+  const plain = items.length ? [] : [...e.dataTransfer.files].map(f => ({path: f.name, file: f}));
   setStatus('<span class="spin"></span>파일 목록을 읽는 중…');
-  const entries = (await Promise.all(items.map(it => readEntry(it, '')))).flat();
+  const entries = items.length ? (await Promise.all(items.map(it => readEntry(it, '')))).flat() : plain;
   processAll(entries);
 });
 $('pickDir').onclick = () => $('dirInput').click();

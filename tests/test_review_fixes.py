@@ -27,6 +27,11 @@ class WebInputTests(unittest.TestCase):
     def test_normal_content_length(self):
         self.assertEqual(_FakeHandler("5")._body(), b"xxxxx")
 
+    def test_truncated_upload_not_analyzed(self):
+        # 화면에서 취소하면 본문이 Content-Length 보다 짧게 끝난다
+        with self.assertRaises(serverlog_web.UploadAborted):
+            _FakeHandler("150")._body()
+
     def test_reserved_port_message(self):
         class Sock(object):
             def __enter__(self): return self
